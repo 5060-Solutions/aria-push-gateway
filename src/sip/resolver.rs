@@ -201,6 +201,91 @@ impl Backend {
     }
 }
 
+/// Where to actually send SIP, in place of what DNS says (the PBX's private
+/// link, say, instead of its public addresses).
+///
+/// Each entry maps either a resolved hostname (an SRV target, or the domain of
+/// an A/AAAA answer) or a resolved IP to the IP to use. It is applied to the
+/// answer after SRV/A resolution, so priority, weight, ports, the cache TTL
+/// and failover across targets are untouched, and [`ResolvedServer::host`]
+/// keeps the DNS name (what a TLS certificate is checked against). A hostname
+/// entry wins over an IP entry. The addresses it maps to are the operator's
+/// own and are trusted as senders even when private (see
+/// [`Self::is_override_target`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AddressOverrides {
+    hosts: HashMap<String, IpAddr>,
+    ips: HashMap<IpAddr, IpAddr>,
+}
+
+impl AddressOverrides {
+    /// Parse `from -> to` pairs. `from` is an IP or a hostname (case and a
+    /// trailing dot do not matter), `to` must be an IP; anything else, or two
+    /// keys that name the same thing, is an error (refuse to start).
+    pub fn parse<'a>(
+        entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> anyhow::Result<Self> {
+        let mut out = Self::default();
+        for (from, to) in entries {
+            let to: IpAddr =
+                to.trim().trim_matches(['[', ']']).parse().map_err(|_| {
+                    anyhow::anyhow!("address override {from:?}: {to:?} is not an IP")
+                })?;
+            let key = from.trim().trim_matches(['[', ']']);
+            let dup = if let Ok(ip) = key.parse::<IpAddr>() {
+                out.ips
+                    .insert(ip.to_canonical(), to.to_canonical())
+                    .is_some()
+            } else {
+                let host = key.trim_end_matches('.').to_ascii_lowercase();
+                anyhow::ensure!(
+                    !host.is_empty(),
+                    "address override with an empty name or address"
+                );
+                out.hosts.insert(host, to.to_canonical()).is_some()
+            };
+            anyhow::ensure!(!dup, "address override {from:?} is listed twice");
+        }
+        Ok(out)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.hosts.is_empty() && self.ips.is_empty()
+    }
+
+    /// The address to use for a server DNS gave as `host` at `ip`.
+    pub fn map(&self, host: &str, ip: IpAddr) -> IpAddr {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        self.hosts
+            .get(&host)
+            .or_else(|| self.ips.get(&ip.to_canonical()))
+            .copied()
+            .unwrap_or(ip)
+    }
+
+    /// Whether `ip` is an address an override sends to.
+    pub fn is_override_target(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        self.hosts
+            .values()
+            .chain(self.ips.values())
+            .any(|t| *t == ip)
+    }
+
+    fn apply(&self, resolution: &mut Resolution) {
+        if self.is_empty() {
+            return;
+        }
+        for s in &mut resolution.servers {
+            let to = self.map(&s.host, s.addr.ip());
+            if to != s.addr.ip() {
+                tracing::info!(host = %s.host, from = %s.addr.ip(), %to, "Using overridden SIP address");
+                s.addr.set_ip(to);
+            }
+        }
+    }
+}
+
 /// Cached SRV resolution result.
 struct CachedResolution {
     resolution: Resolution,
@@ -211,6 +296,7 @@ struct CachedResolution {
 pub struct SrvResolver {
     backend: Backend,
     cache: RwLock<HashMap<(String, Wanted), CachedResolution>>,
+    overrides: AddressOverrides,
 }
 
 impl SrvResolver {
@@ -221,6 +307,7 @@ impl SrvResolver {
         Ok(Self {
             backend: Backend::Dns(Box::new(resolver)),
             cache: RwLock::new(HashMap::new()),
+            overrides: AddressOverrides::default(),
         })
     }
 
@@ -230,7 +317,26 @@ impl SrvResolver {
         Self {
             backend: Backend::Static(table),
             cache: RwLock::new(HashMap::new()),
+            overrides: AddressOverrides::default(),
         }
+    }
+
+    /// Send to other addresses than DNS gives (see [`AddressOverrides`]).
+    #[cfg(test)]
+    pub fn with_overrides(mut self, overrides: AddressOverrides) -> Self {
+        self.overrides = overrides;
+        self
+    }
+
+    /// [`Self::with_overrides`] on a resolver already in place.
+    pub fn set_overrides(&mut self, overrides: AddressOverrides) {
+        self.overrides = overrides;
+    }
+
+    /// Whether `ip` is an address an override sends to: trusted as a sender
+    /// even though it is private.
+    pub fn is_override_target(&self, ip: IpAddr) -> bool {
+        self.overrides.is_override_target(ip)
     }
 
     /// Resolve a SIP domain to an ordered list of server addresses.
@@ -261,7 +367,7 @@ impl SrvResolver {
         // An IP literal names the server directly; there is nothing to look up.
         if let Ok(ip) = domain.trim_matches(['[', ']']).parse::<IpAddr>() {
             let t = wanted.fallback();
-            return Ok(Resolution {
+            let mut resolution = Resolution {
                 servers: vec![ResolvedServer {
                     addr: SocketAddr::new(ip, port),
                     priority: 0,
@@ -270,7 +376,9 @@ impl SrvResolver {
                 }],
                 ttl: Duration::from_secs(300),
                 transport: t,
-            });
+            };
+            self.overrides.apply(&mut resolution);
+            return Ok(resolution);
         }
 
         let key = (domain.to_ascii_lowercase(), wanted);
@@ -289,13 +397,14 @@ impl SrvResolver {
             }
         }
 
-        let resolution = match self.resolve_srv(domain, wanted).await? {
+        let mut resolution = match self.resolve_srv(domain, wanted).await? {
             Some(r) => r,
             None => {
                 self.resolve_a_record(domain, port, wanted.fallback())
                     .await?
             }
         };
+        self.overrides.apply(&mut resolution);
         self.cache.write().await.insert(
             key,
             CachedResolution {
@@ -590,5 +699,110 @@ mod tests {
             r.resolve("d.test", 5060, "auto").await.unwrap().transport,
             Transport::Udp
         );
+    }
+
+    fn overrides(pairs: &[(&str, &str)]) -> AddressOverrides {
+        AddressOverrides::parse(pairs.iter().copied()).unwrap()
+    }
+
+    fn cluster(o: AddressOverrides) -> SrvResolver {
+        table(
+            &[(
+                "_sip._udp.sip.example.com",
+                &[
+                    (10, 5060, "node1.sip.example.com"),
+                    (20, 5060, "node2.sip.example.com"),
+                ],
+            )],
+            &[
+                ("node1.sip.example.com", "203.0.113.1"),
+                ("node2.sip.example.com", "203.0.113.2"),
+            ],
+        )
+        .with_overrides(o)
+    }
+
+    #[tokio::test]
+    async fn a_host_override_replaces_the_address_and_keeps_order_and_names() {
+        let r = cluster(overrides(&[
+            ("node1.sip.example.com", "10.8.0.1"),
+            ("node2.SIP.example.com.", "10.8.0.2"),
+        ]));
+        let got = r.resolve("sip.example.com", 5060, "udp").await.unwrap();
+        assert_eq!(addrs(&got.servers), ["10.8.0.1:5060", "10.8.0.2:5060"]);
+        assert_eq!(
+            got.servers.iter().map(|s| s.priority).collect::<Vec<_>>(),
+            [10, 20]
+        );
+        // The DNS name stays, for TLS certificate checks.
+        assert_eq!(got.servers[0].host, "node1.sip.example.com");
+        assert_eq!(got.transport, Transport::Udp);
+        // A cached answer is the overridden one too.
+        let again = r.resolve("sip.example.com", 5060, "udp").await.unwrap();
+        assert_eq!(addrs(&again.servers), ["10.8.0.1:5060", "10.8.0.2:5060"]);
+    }
+
+    #[tokio::test]
+    async fn an_ip_override_maps_the_public_address_and_leaves_others_alone() {
+        let r = cluster(overrides(&[("203.0.113.2", "10.8.0.2")]));
+        let got = r.resolve("sip.example.com", 5060, "udp").await.unwrap();
+        assert_eq!(addrs(&got.servers), ["203.0.113.1:5060", "10.8.0.2:5060"]);
+    }
+
+    #[tokio::test]
+    async fn a_host_override_beats_an_ip_override() {
+        let r = cluster(overrides(&[
+            ("203.0.113.1", "10.9.9.9"),
+            ("node1.sip.example.com", "10.8.0.1"),
+        ]));
+        let got = r.resolve("sip.example.com", 5060, "udp").await.unwrap();
+        assert_eq!(got.servers[0].addr.to_string(), "10.8.0.1:5060");
+    }
+
+    #[tokio::test]
+    async fn overrides_apply_to_a_records_and_ip_literals() {
+        let r = table(&[], &[("pbx.example.com", "203.0.113.5")]).with_overrides(overrides(&[
+            ("pbx.example.com", "10.8.0.5"),
+            ("192.0.2.1", "10.8.0.6"),
+        ]));
+        let a = r.resolve("pbx.example.com", 5070, "udp").await.unwrap();
+        assert_eq!(addrs(&a.servers), ["10.8.0.5:5070"]);
+        let lit = r.resolve("192.0.2.1", 5060, "udp").await.unwrap();
+        assert_eq!(addrs(&lit.servers), ["10.8.0.6:5060"]);
+    }
+
+    #[tokio::test]
+    async fn without_overrides_nothing_changes() {
+        let r = cluster(AddressOverrides::default());
+        let got = r.resolve("sip.example.com", 5060, "udp").await.unwrap();
+        assert_eq!(
+            addrs(&got.servers),
+            ["203.0.113.1:5060", "203.0.113.2:5060"]
+        );
+    }
+
+    #[test]
+    fn override_parsing_refuses_bad_entries() {
+        assert!(AddressOverrides::parse([("a.example.com", "not-an-ip")]).is_err());
+        assert!(AddressOverrides::parse([("a.example.com", "node.example.com")]).is_err());
+        assert!(AddressOverrides::parse([("", "10.0.0.1")]).is_err());
+        assert!(AddressOverrides::parse([
+            ("A.example.com", "10.0.0.1"),
+            ("a.example.com.", "10.0.0.2")
+        ])
+        .is_err());
+        assert!(
+            AddressOverrides::parse([("1.2.3.4", "10.0.0.1"), ("1.2.3.4", "10.0.0.2")]).is_err()
+        );
+        assert!(AddressOverrides::parse([]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn override_targets_are_the_addresses_mapped_to() {
+        let o = overrides(&[("n1.example.com", "10.8.0.1"), ("203.0.113.2", "10.8.0.2")]);
+        assert!(o.is_override_target("10.8.0.1".parse().unwrap()));
+        assert!(o.is_override_target("10.8.0.2".parse().unwrap()));
+        assert!(!o.is_override_target("203.0.113.2".parse().unwrap()));
+        assert!(!o.is_override_target("10.8.0.3".parse().unwrap()));
     }
 }

@@ -17,9 +17,29 @@ pub struct SipConfig {
     /// `TRUSTED_SIP_SOURCES` environment variable.
     #[serde(default)]
     pub trusted_sources: Option<String>,
+    /// Where to actually send SIP, in place of what DNS gives: a resolved
+    /// hostname (SRV target) or IP, mapped to an IP. For example
+    /// `"node1.sip.example.com" = "10.8.0.1"` sends to the PBX node over the
+    /// private link. Applied after SRV resolution, so priority, weight and
+    /// failover are kept. The addresses mapped to are trusted as senders.
+    #[serde(default)]
+    pub address_overrides: std::collections::BTreeMap<String, String>,
 }
 
 impl SipConfig {
+    /// `[sip.address_overrides]`, validated. Invalid entries are an error
+    /// (refuse to start).
+    pub fn resolve_address_overrides(
+        &self,
+    ) -> anyhow::Result<crate::sip::resolver::AddressOverrides> {
+        crate::sip::resolver::AddressOverrides::parse(
+            self.address_overrides
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+        )
+        .map_err(|e| anyhow::anyhow!("[sip.address_overrides]: {e}"))
+    }
+
     /// The allowlist: `TRUSTED_SIP_SOURCES` if set and non-blank, else the
     /// config value. Invalid entries are an error (refuse to start).
     pub fn resolve_trusted_sources(&self) -> anyhow::Result<crate::sip::trust::TrustedSources> {
@@ -265,6 +285,7 @@ mod tests {
     fn trusted_sources_come_from_env_or_config() {
         let cfg = SipConfig {
             trusted_sources: Some("10.0.0.0/8".into()),
+            ..SipConfig::default()
         };
         let ip = |s: &str| s.parse().unwrap();
         let from_cfg = cfg.trusted_sources_from(None).unwrap();
@@ -280,6 +301,36 @@ mod tests {
             .trusted_sources_from(None)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn address_overrides_come_from_the_sip_table() {
+        #[derive(Deserialize)]
+        struct Doc {
+            sip: SipConfig,
+        }
+        let cfg: Doc = toml::from_str(
+            r#"
+            [sip.address_overrides]
+            "node1.sip.example.com" = "10.8.0.1"
+            "203.0.113.2" = "10.8.0.2"
+            "#,
+        )
+        .unwrap();
+        let o = cfg.sip.resolve_address_overrides().unwrap();
+        assert_eq!(
+            o.map("node1.sip.example.com", "203.0.113.1".parse().unwrap()),
+            "10.8.0.1".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert!(SipConfig::default()
+            .resolve_address_overrides()
+            .unwrap()
+            .is_empty());
+        let bad = SipConfig {
+            address_overrides: [("a.example.com".to_string(), "nope".to_string())].into(),
+            ..SipConfig::default()
+        };
+        assert!(bad.resolve_address_overrides().is_err());
     }
 
     #[test]

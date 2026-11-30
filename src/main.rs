@@ -78,8 +78,16 @@ async fn main() -> anyhow::Result<()> {
     if !trusted_sources.is_empty() {
         tracing::info!(?trusted_sources, "Extra trusted SIP sources");
     }
+    let address_overrides = config
+        .sip
+        .resolve_address_overrides()
+        .map_err(|e| anyhow::anyhow!("refusing to start: {e}"))?;
+    if !address_overrides.is_empty() {
+        tracing::info!(?address_overrides, "SIP address overrides");
+    }
     let sip_proxy = Arc::new(
         sip::SipProxyManager::new()
+            .with_address_overrides(address_overrides)
             .with_trusted_sources(trusted_sources)
             .with_local_targets(
                 std::env::var("SIP_ALLOW_LOCAL_TARGETS")
