@@ -32,6 +32,15 @@ token_expiry_secs = 2592000
 # overrides this.
 # trusted_sources = "10.10.0.0/16, 203.0.113.7"
 
+# Send SIP to other addresses than DNS gives, e.g. to the PBX nodes over a
+# private link (WireGuard) so SDES keys in SDP never cross the public
+# internet. Keys are a resolved hostname (SRV target) or IP, values the IP to
+# use. Applied after SRV resolution: priority, weight and failover are kept.
+# The addresses mapped to are trusted as senders; the public ones no longer are.
+# [sip.address_overrides]
+# "node1.sip.example.com" = "10.8.0.1"
+# "node2.sip.example.com" = "10.8.0.2"
+
 # ── Push Notification Providers ──────────────────────────────────────────────
 
 # Apple Push Notification Service (iOS)

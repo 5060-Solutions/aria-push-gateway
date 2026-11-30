@@ -321,6 +321,21 @@ pub struct TestTiming {
     pub pong_timeout: Option<Duration>,
 }
 
+/// The resolved targets that may be trusted as senders: as
+/// [`super::trust::trustable_targets`], plus any address an operator override
+/// sends to (it is the operator's own, so a private link address is fine).
+fn trustable(
+    resolver: &SrvResolver,
+    ips: impl IntoIterator<Item = std::net::IpAddr>,
+    allow_local: bool,
+) -> Vec<std::net::IpAddr> {
+    ips.into_iter()
+        .filter(|ip| {
+            allow_local || super::trust::is_public_target(*ip) || resolver.is_override_target(*ip)
+        })
+        .collect()
+}
+
 impl SipProxyManager {
     pub fn new() -> Self {
         let resolver = SrvResolver::new().expect("Failed to create DNS resolver");
@@ -394,6 +409,17 @@ impl SipProxyManager {
     /// Trust non-public resolved registrar addresses (local development).
     pub fn with_local_targets(mut self, allow: bool) -> Self {
         self.allow_local_targets = allow;
+        self
+    }
+
+    /// Send SIP to other addresses than DNS gives (see
+    /// [`super::resolver::AddressOverrides`]). Call while building the
+    /// manager, before any registration starts; it sets the overrides of the
+    /// manager's current resolver.
+    pub fn with_address_overrides(mut self, overrides: super::resolver::AddressOverrides) -> Self {
+        let resolver = Arc::get_mut(&mut self.resolver)
+            .expect("the resolver is not shared while the manager is being built");
+        resolver.set_overrides(overrides);
         self
     }
 
@@ -525,7 +551,8 @@ impl SipProxyManager {
             socket: socket.clone(),
             server_addr,
             peers: SourcePolicy::new(
-                super::trust::trustable_targets(
+                trustable(
+                    &self.resolver,
                     machine.servers().iter().map(|r| r.addr.ip()),
                     self.allow_local_targets,
                 ),
@@ -879,7 +906,11 @@ impl SipProxyManager {
                 Action::Trust(ips) => {
                     let mut r = reg.write().await;
                     let allow = r.allow_local_targets;
-                    r.peers.set_ips(super::trust::trustable_targets(ips, allow));
+                    let ips = match &r.resolver {
+                        Some(resolver) => trustable(resolver, ips, allow),
+                        None => super::trust::trustable_targets(ips, allow),
+                    };
+                    r.peers.set_ips(ips);
                 }
                 Action::HealthCheckFailed(target) => {
                     let r = reg.read().await;
@@ -1464,7 +1495,8 @@ impl SipProxyManager {
             handoff,
             ring_timeout: self.ring_timeout,
             sources: SourcePolicy::new(
-                super::trust::trustable_targets(
+                trustable(
+                    &self.resolver,
                     resolved.servers.iter().map(|r| r.addr.ip()),
                     self.allow_local_targets,
                 ),
@@ -2512,6 +2544,76 @@ Content-Length: 0\r\n\r\n";
             To: <sip:1001@y>\r\nCall-ID: o1\r\nCSeq: 1 OPTIONS\r\n\r\n";
         pbx.send_to(opts.as_bytes(), gw).await.unwrap();
         nothing_arrives(&pbx).await;
+    }
+
+    /// A registrar DNS puts at a public address, overridden to a private
+    /// one: the REGISTER goes to the override, its Via/Contact name the local
+    /// address that reaches it, and that address (not DNS's) is the one the
+    /// gateway takes SIP from, though it is loopback/private and local
+    /// targets are not allowed.
+    #[tokio::test]
+    async fn an_overridden_registrar_is_registered_with_and_trusted_at_the_override() {
+        use super::super::resolver::{AddressOverrides, StaticDns};
+        let pbx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut dns = StaticDns::default();
+        dns.hosts.insert(
+            "node.sip.example.test".into(),
+            vec!["203.0.113.9".parse().unwrap()],
+        );
+        let resolver = SrvResolver::with_static(dns).with_overrides(
+            AddressOverrides::parse([("node.sip.example.test", "127.0.0.1")]).unwrap(),
+        );
+        let mgr = SipProxyManager::new()
+            .with_resolver(resolver)
+            .with_local_targets(false);
+        let mut acct = account(&pbx);
+        acct.registrar = Some("node.sip.example.test".into());
+        mgr.register_device(
+            "dev1".into(),
+            acct,
+            Arc::new(PushManager::new_noop()),
+            Arc::new(HandoffManager::new()),
+        )
+        .await
+        .unwrap();
+        let (register, gw) = recv_from(&pbx).await;
+        assert!(register.starts_with("REGISTER "), "{register}");
+        // Via and Contact carry the address that reaches the override.
+        let via = message::extract_header(&register, "Via").unwrap();
+        let contact = message::extract_header(&register, "Contact").unwrap();
+        assert!(via.contains("127.0.0.1"), "{via}");
+        assert!(contact.contains("127.0.0.1"), "{contact}");
+        // The override address is trusted as a sender.
+        let opts = "OPTIONS sip:1001@127.0.0.1 SIP/2.0\r\n\
+            Via: SIP/2.0/UDP 127.0.0.1;branch=z9hG4bK-o\r\nFrom: <sip:x@y>;tag=1\r\n\
+            To: <sip:1001@y>\r\nCall-ID: o1\r\nCSeq: 1 OPTIONS\r\n\r\n";
+        pbx.send_to(opts.as_bytes(), gw).await.unwrap();
+        let (answer, _) = recv_from(&pbx).await;
+        assert!(answer.starts_with("SIP/2.0 200"), "{answer}");
+    }
+
+    #[test]
+    fn only_override_targets_are_trusted_when_private() {
+        use super::super::resolver::{AddressOverrides, StaticDns};
+        let ip = |s: &str| -> std::net::IpAddr { s.parse().unwrap() };
+        let resolver = SrvResolver::with_static(StaticDns::default())
+            .with_overrides(AddressOverrides::parse([("n1.example.test", "10.8.0.1")]).unwrap());
+        let got = trustable(
+            &resolver,
+            [
+                ip("10.8.0.1"),
+                ip("10.8.0.9"),
+                ip("203.0.113.1"),
+                ip("127.0.0.1"),
+            ],
+            false,
+        );
+        assert_eq!(got, [ip("10.8.0.1"), ip("203.0.113.1")]);
+        // Local development trusts everything, as before.
+        assert_eq!(
+            trustable(&resolver, [ip("10.8.0.9")], true),
+            [ip("10.8.0.9")]
+        );
     }
 
     #[tokio::test]
