@@ -34,6 +34,9 @@ pub struct SipAccountConfig {
     /// `ios` or `android`: named in the REGISTER's User-Agent, which is how
     /// the PBX labels the device ("Aria for Android").
     pub platform: String,
+    /// The app can place a call itself when the PBX asks (`originate` at
+    /// device registration): its REGISTER Contact carries `+aria-refer`.
+    pub originate: bool,
 }
 
 impl SipAccountConfig {
@@ -150,6 +153,16 @@ impl ProxyRegistration {
         )
     }
 
+    /// Whether the app declared it can originate (`+aria-refer`).
+    pub(crate) fn can_originate(&self) -> bool {
+        self.config.originate
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_originate(&mut self, originate: bool) {
+        self.config.originate = originate;
+    }
+
     /// A registration bound to `socket`, for exercising call handling in tests.
     #[cfg(test)]
     pub(crate) fn for_test(
@@ -170,6 +183,7 @@ impl ProxyRegistration {
                 auth_username: None,
                 display_name: String::new(),
                 platform: "android".into(),
+                originate: false,
             },
             socket,
             server_addr: local_addr,
@@ -747,6 +761,7 @@ impl SipProxyManager {
                 r.expires(),
                 &r.instance,
                 &r.config.platform,
+                r.config.originate,
             );
             (msg, r.server_addr, r.socket.clone())
         };
@@ -1108,6 +1123,16 @@ impl SipProxyManager {
                     socket.send_to(resp.as_bytes(), from).await?;
                 }
             }
+            // The PBX's REFER of an originate call (see
+            // `HandoffManager::handle_originate_refer`); any other is ignored.
+            "REFER" if in_dialog => {
+                if !handoff
+                    .handle_originate_refer(&call_id, text, from, socket)
+                    .await?
+                {
+                    tracing::debug!("Ignoring REFER request");
+                }
+            }
             "OPTIONS" => {
                 if let Some(resp) = message::build_simple_response(text, 200, "OK") {
                     handoff
@@ -1173,7 +1198,8 @@ impl SipProxyManager {
             message::extract_from_uri(text).unwrap_or(("unknown".into(), "unknown".into()));
         let caller_uri = format!("{caller_user}@{caller_domain}");
         let caller_name = message::extract_display_name(text);
-        let extras = IncomingCallExtras::from_invite(text);
+        let extras = IncomingCallExtras::from_invite(text)
+            .allowing_originate(reg.read().await.can_originate());
         let call_id = message::extract_header(text, "Call-ID").unwrap_or_default();
 
         if let Some((_, sdp)) = text.split_once("\r\n\r\n") {
@@ -1377,6 +1403,7 @@ impl SipProxyManager {
                         r.expires(),
                         &r.instance,
                         &r.config.platform,
+                        r.config.originate,
                     );
 
                     (msg, r.server_addr, r.socket.clone())
@@ -2140,6 +2167,11 @@ Content-Length: 0\r\n\r\n";
     }
 
     fn incoming_invite(branch: &str) -> String {
+        incoming_invite_with(branch, "")
+    }
+
+    /// [`incoming_invite`] plus `extra`, header lines ending in CRLF.
+    fn incoming_invite_with(branch: &str, extra: &str) -> String {
         let sdp = "v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio 4000 RTP/AVP 0\r\n";
         format!(
             "INVITE sip:1001@127.0.0.1 SIP/2.0\r\n\
@@ -2149,7 +2181,7 @@ Content-Length: 0\r\n\r\n";
              From: \"Bob\" <sip:2000@pbx.example.com>;tag=pbxtag\r\n\
              To: <sip:1001@pbx.example.com>\r\n\
              Call-ID: in-1\r\nCSeq: 10 INVITE\r\n\
-             Contact: <sip:2000@127.0.0.1:5060>\r\n\
+             Contact: <sip:2000@127.0.0.1:5060>\r\n{extra}\
              Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
             sdp.len()
         )
@@ -2172,6 +2204,7 @@ Content-Length: 0\r\n\r\n";
         ));
         let mut r = ProxyRegistration::for_test(gw, "pbx.example.com", handoff.clone());
         r.trust_peer(pbx_addr);
+        r.set_originate(true);
         r.push_manager = fcm.manager("test-device").await;
         (handoff, Arc::new(RwLock::new(r)), pbx, pbx_addr)
     }
@@ -2179,9 +2212,14 @@ Content-Length: 0\r\n\r\n";
     /// An incoming call ringing on a registration that trusts the fake PBX;
     /// the 100 Trying and the 180 Ringing have been consumed.
     async fn ringing() -> Ringing {
+        ringing_with("").await
+    }
+
+    /// [`ringing`] for an INVITE that carries the header lines `extra`.
+    async fn ringing_with(extra: &str) -> Ringing {
         let mut fcm = MockFcm::start().await;
         let (handoff, reg, pbx, pbx_addr) = registration_pushing_to(&fcm).await;
-        let invite = incoming_invite("z9hG4bK-in1");
+        let invite = incoming_invite_with("z9hG4bK-in1", extra);
         SipProxyManager::handle_message(&reg, &invite, pbx_addr)
             .await
             .unwrap();
@@ -2467,6 +2505,7 @@ Content-Length: 0\r\n\r\n";
             auth_username: None,
             display_name: String::new(),
             platform: "android".into(),
+            originate: false,
         }
     }
 
@@ -2961,5 +3000,333 @@ Content-Length: 0\r\n\r\n";
             .map(|m| message::extract_to_tag(m))
             .collect();
         assert!(tags.len() >= 2 && tags.iter().all(|tag| tag.is_some() && *tag == tags[0]));
+    }
+
+    const ORIGINATE_ID: &str = "0b9f3a52-6c1e-4d57-8f0a-3f6f1c2d9e41";
+
+    fn originate_header(to: &str) -> String {
+        format!("Subject: Click to call\r\nX-Aria-Originate: {ORIGINATE_ID};to={to}\r\n")
+    }
+
+    /// An answered originate call: the gateway's 200 and the 200's dialog.
+    async fn answered_originate(to: &str) -> (Ringing, String) {
+        let r = ringing_with(&originate_header(to)).await;
+        r.handoff
+            .accept_call(
+                &r.token,
+                "v=0\r\nc=IN IP4 10.1.1.1\r\nm=audio 5000 RTP/AVP 0\r\n".into(),
+            )
+            .await
+            .unwrap();
+        let ok = recv_text(&r.pbx).await;
+        assert!(ok.starts_with("SIP/2.0 200 OK\r\n"), "{ok}");
+        SipProxyManager::handle_message(&r.reg, &ack_for(&ok, "z9hG4bK-ack"), r.pbx_addr)
+            .await
+            .unwrap();
+        (r, ok)
+    }
+
+    /// The PBX's REFER in the dialog of `ok`.
+    fn originate_refer(ok: &str, cseq: u32, refer_to: &str) -> String {
+        let h = |n: &str| message::extract_header(ok, n).unwrap();
+        format!(
+            "REFER sip:aria-gateway@127.0.0.1 SIP/2.0\r\n\
+             Via: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-refer{cseq}\r\n\
+             From: {}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: {cseq} REFER\r\n\
+             Refer-To: <sip:{refer_to}@pbx.example.com>\r\n\
+             Referred-By: <sip:1001@pbx.example.com>\r\nContent-Length: 0\r\n\r\n",
+            h("From"),
+            h("To"),
+            h("Call-ID"),
+        )
+    }
+
+    async fn status_json(r: &Ringing) -> String {
+        serde_json::to_string(&r.handoff.get_call_status(&r.token).await).unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_offer_of_a_marked_invite_carries_the_originate_marker() {
+        let r = ringing_with(&originate_header("+15551234567")).await;
+        let offer =
+            serde_json::to_value(r.handoff.get_call_offer(&r.token).await.unwrap()).unwrap();
+        assert_eq!(
+            offer["x_aria_originate"],
+            serde_json::json!({"id": ORIGINATE_ID, "to": "+15551234567"})
+        );
+        assert_eq!(offer["caller_uri"], "2000@pbx.example.com");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_marker_is_an_ordinary_call() {
+        for bad in [
+            format!("X-Aria-Originate: {ORIGINATE_ID};to=12x\r\n"),
+            format!("X-Aria-Originate: {ORIGINATE_ID};to={}\r\n", "1".repeat(33)),
+            "X-Aria-Originate: garbage\r\n".to_string(),
+            format!("X-Aria-Originate: {ORIGINATE_ID};to=1\r\nX-Aria-Originate: {ORIGINATE_ID};to=2\r\n"),
+        ] {
+            let r = ringing_with(&bad).await;
+            let offer =
+                serde_json::to_value(r.handoff.get_call_offer(&r.token).await.unwrap()).unwrap();
+            assert!(offer.get("x_aria_originate").is_none(), "{bad}");
+            assert_eq!(offer["caller_uri"], "2000@pbx.example.com", "still offered");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_marked_invite_from_an_untrusted_source_is_dropped() {
+        let mut fcm = MockFcm::start().await;
+        let (handoff, reg, pbx, _pbx_addr) = registration_pushing_to(&fcm).await;
+        let foreign: SocketAddr = "192.0.2.66:5060".parse().unwrap();
+        let invite = incoming_invite_with("z9hG4bK-in1", &originate_header("1002"));
+        SipProxyManager::handle_message(&reg, &invite, foreign)
+            .await
+            .unwrap();
+        nothing_arrives(&pbx).await;
+        assert_eq!(handoff.pending_count().await, 0, "no call may be offered");
+        assert!(fcm.delivered.try_recv().is_err(), "no push may be sent");
+    }
+
+    #[tokio::test]
+    async fn the_pbx_refer_of_a_marked_dialog_is_accepted_and_reported() {
+        let (r, ok) = answered_originate("+15551234567").await;
+        assert_eq!(status_json(&r).await, r#"{"status":"active"}"#);
+
+        let refer = originate_refer(&ok, 3, "+15551234567");
+        SipProxyManager::handle_message(&r.reg, &refer, r.pbx_addr)
+            .await
+            .unwrap();
+        let accepted = recv_text(&r.pbx).await;
+        assert!(
+            accepted.starts_with("SIP/2.0 202 Accepted\r\n"),
+            "{accepted}"
+        );
+        assert_eq!(
+            message::extract_header(&accepted, "CSeq").unwrap(),
+            "3 REFER"
+        );
+
+        // RFC 3515: a NOTIFY with 100 Trying, then the final one, on the
+        // dialog, tied to the REFER by its CSeq.
+        let first = recv_text(&r.pbx).await;
+        let last = recv_text(&r.pbx).await;
+        for (notify, status, state) in [
+            (&first, "SIP/2.0 100 Trying\r\n", "active;expires=60"),
+            (&last, "SIP/2.0 200 OK\r\n", "terminated;reason=noresource"),
+        ] {
+            assert!(notify.starts_with("NOTIFY "), "{notify}");
+            assert_eq!(
+                message::extract_header(notify, "Event").unwrap(),
+                "refer;id=3"
+            );
+            assert_eq!(
+                message::extract_header(notify, "Subscription-State").unwrap(),
+                state
+            );
+            assert_eq!(
+                message::extract_header(notify, "Content-Type").unwrap(),
+                "message/sipfrag;version=2.0"
+            );
+            assert!(notify.ends_with(&format!("\r\n\r\n{status}")), "{notify}");
+            assert_eq!(
+                message::extract_header(notify, "Call-ID"),
+                message::extract_header(&ok, "Call-ID")
+            );
+            // The gateway is the UAS of the INVITE: its tag is in From.
+            assert_eq!(
+                message::extract_header(notify, "From"),
+                message::extract_header(&ok, "To")
+            );
+        }
+        let cseq = |m: &str| -> u32 {
+            message::extract_header(m, "CSeq")
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        assert_eq!(cseq(&last), cseq(&first) + 1);
+
+        // The app learns what to dial, in /status.
+        let want = format!(
+            r#"{{"status":"active","originate_refer":{{"id":"{ORIGINATE_ID}","to":"+15551234567"}}}}"#
+        );
+        assert_eq!(status_json(&r).await, want);
+
+        // The PBX's BYE ends the call; the app still finds the instruction.
+        let bye = bye("in-1").replace("gwtag", &message::extract_to_tag(&ok).unwrap());
+        SipProxyManager::handle_message(&r.reg, &bye, r.pbx_addr)
+            .await
+            .unwrap();
+        let ended = status_json(&r).await;
+        assert!(ended.contains(r#""status":"ended""#), "{ended}");
+        assert!(
+            ended.contains(&format!(
+                r#""originate_refer":{{"id":"{ORIGINATE_ID}","to":"+15551234567"}}"#
+            )),
+            "{ended}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retransmitted_originate_refer_is_answered_again_not_notified_again() {
+        let (r, ok) = answered_originate("1002").await;
+        let refer = originate_refer(&ok, 3, "1002");
+        SipProxyManager::handle_message(&r.reg, &refer, r.pbx_addr)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            recv_text(&r.pbx).await; // 202 and both NOTIFYs
+        }
+        SipProxyManager::handle_message(&r.reg, &refer, r.pbx_addr)
+            .await
+            .unwrap();
+        assert!(recv_text(&r.pbx).await.starts_with("SIP/2.0 202"));
+        nothing_arrives(&r.pbx).await;
+    }
+
+    #[tokio::test]
+    async fn a_refer_to_another_target_is_not_accepted() {
+        let (r, ok) = answered_originate("1002").await;
+        for (cseq, target) in [(3, "1003"), (4, "+1002"), (5, "10022"), (6, "911")] {
+            let refer = originate_refer(&ok, cseq, target);
+            SipProxyManager::handle_message(&r.reg, &refer, r.pbx_addr)
+                .await
+                .unwrap();
+        }
+        nothing_arrives(&r.pbx).await;
+        assert_eq!(status_json(&r).await, r#"{"status":"active"}"#);
+        // The right one still works afterwards.
+        SipProxyManager::handle_message(&r.reg, &originate_refer(&ok, 7, "1002"), r.pbx_addr)
+            .await
+            .unwrap();
+        assert!(recv_text(&r.pbx).await.starts_with("SIP/2.0 202"));
+    }
+
+    #[tokio::test]
+    async fn a_refer_on_an_unmarked_dialog_is_not_accepted() {
+        let r = ringing().await;
+        r.handoff
+            .accept_call(
+                &r.token,
+                "v=0\r\nc=IN IP4 10.1.1.1\r\nm=audio 5000 RTP/AVP 0\r\n".into(),
+            )
+            .await
+            .unwrap();
+        let ok = recv_text(&r.pbx).await;
+        SipProxyManager::handle_message(&r.reg, &ack_for(&ok, "z9hG4bK-ack"), r.pbx_addr)
+            .await
+            .unwrap();
+        SipProxyManager::handle_message(&r.reg, &originate_refer(&ok, 3, "1002"), r.pbx_addr)
+            .await
+            .unwrap();
+        nothing_arrives(&r.pbx).await;
+        assert_eq!(status_json(&r).await, r#"{"status":"active"}"#);
+    }
+
+    #[tokio::test]
+    async fn a_refer_that_is_out_of_dialog_or_from_a_stranger_is_not_accepted() {
+        let (r, ok) = answered_originate("1002").await;
+        // Wrong To tag: not this dialog.
+        let stray = originate_refer(&ok, 3, "1002").replace("tag=gwtag", "tag=other");
+        let stray = stray.replace(
+            &format!("tag={}", message::extract_to_tag(&ok).unwrap()),
+            "tag=other",
+        );
+        SipProxyManager::handle_message(&r.reg, &stray, r.pbx_addr)
+            .await
+            .unwrap();
+        // Right dialog, wrong source address: dropped before any handling.
+        let foreign: SocketAddr = "192.0.2.66:5060".parse().unwrap();
+        SipProxyManager::handle_message(&r.reg, &originate_refer(&ok, 4, "1002"), foreign)
+            .await
+            .unwrap();
+        nothing_arrives(&r.pbx).await;
+        assert_eq!(status_json(&r).await, r#"{"status":"active"}"#);
+    }
+
+    #[tokio::test]
+    async fn without_the_originate_flag_a_marked_invite_is_an_ordinary_call() {
+        let mut fcm = MockFcm::start().await;
+        let (handoff, reg, pbx, pbx_addr) = registration_pushing_to(&fcm).await;
+        reg.write().await.set_originate(false);
+        let invite = incoming_invite_with("z9hG4bK-in1", &originate_header("1002"));
+        SipProxyManager::handle_message(&reg, &invite, pbx_addr)
+            .await
+            .unwrap();
+        recv_text(&pbx).await; // 100
+        recv_text(&pbx).await; // 180
+        let token = handoff.pending_token("in-1").await.unwrap();
+        assert_eq!(fcm.delivered.recv().await.unwrap().0, token);
+        let offer = serde_json::to_value(handoff.get_call_offer(&token).await.unwrap()).unwrap();
+        assert!(offer.get("x_aria_originate").is_none());
+
+        // Answered, its REFER is ignored like any other.
+        handoff
+            .accept_call(
+                &token,
+                "v=0\r\nc=IN IP4 10.1.1.1\r\nm=audio 5000 RTP/AVP 0\r\n".into(),
+            )
+            .await
+            .unwrap();
+        let ok = recv_text(&pbx).await;
+        SipProxyManager::handle_message(&reg, &ack_for(&ok, "z9hG4bK-ack"), pbx_addr)
+            .await
+            .unwrap();
+        SipProxyManager::handle_message(&reg, &originate_refer(&ok, 3, "1002"), pbx_addr)
+            .await
+            .unwrap();
+        nothing_arrives(&pbx).await;
+        let status = serde_json::to_string(&handoff.get_call_status(&token).await).unwrap();
+        assert_eq!(status, r#"{"status":"active"}"#);
+    }
+
+    #[test]
+    fn the_push_extras_drop_the_marker_unless_allowed() {
+        let raw = format!("INVITE sip:a@b SIP/2.0\r\n{}\r\n", originate_header("1002"));
+        assert!(IncomingCallExtras::from_invite(&raw)
+            .allowing_originate(true)
+            .originate
+            .is_some());
+        assert!(IncomingCallExtras::from_invite(&raw)
+            .allowing_originate(false)
+            .originate
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_second_refer_after_acceptance_gets_no_answer_and_changes_nothing() {
+        let (r, ok) = answered_originate("1002").await;
+        SipProxyManager::handle_message(&r.reg, &originate_refer(&ok, 3, "1002"), r.pbx_addr)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            recv_text(&r.pbx).await;
+        }
+        let before = status_json(&r).await;
+        SipProxyManager::handle_message(&r.reg, &originate_refer(&ok, 4, "1002"), r.pbx_addr)
+            .await
+            .unwrap();
+        nothing_arrives(&r.pbx).await;
+        assert_eq!(status_json(&r).await, before);
+    }
+
+    #[tokio::test]
+    async fn a_refer_after_the_bye_gets_no_answer() {
+        let (r, ok) = answered_originate("1002").await;
+        let bye = bye("in-1").replace("gwtag", &message::extract_to_tag(&ok).unwrap());
+        SipProxyManager::handle_message(&r.reg, &bye, r.pbx_addr)
+            .await
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        while r.pbx.try_recv(&mut buf).is_ok() {}
+        SipProxyManager::handle_message(&r.reg, &originate_refer(&ok, 3, "1002"), r.pbx_addr)
+            .await
+            .unwrap();
+        nothing_arrives(&r.pbx).await;
+        let ended = status_json(&r).await;
+        assert!(!ended.contains("originate_refer"), "{ended}");
     }
 }

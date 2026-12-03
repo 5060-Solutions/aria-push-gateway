@@ -166,6 +166,12 @@ pub struct ActiveCall {
     local_sdp: String,
     /// Our Contact URI on this dialog.
     contact: String,
+    /// The PBX's `X-Aria-Originate` marker on the INVITE that started this
+    /// dialog; only a dialog with one may be REFERred by the PBX.
+    originate: Option<message::Originate>,
+    /// Set once the PBX's REFER for that marker was accepted: the app is to
+    /// place the call (`originate_refer` in `/status`).
+    originate_refer: std::sync::Mutex<Option<message::Originate>>,
     /// Branch of the INVITE that created the dialog, for an incoming call.
     invite_branch: Option<String>,
     /// While a 2xx to an INVITE is being retransmitted: its CSeq number and
@@ -205,6 +211,8 @@ impl ActiveCall {
             transfer: std::sync::Mutex::new(TransferTrack::default()),
             local_sdp: String::new(),
             contact: String::new(),
+            originate: None,
+            originate_refer: std::sync::Mutex::new(None),
             invite_branch: None,
             ack_wait: std::sync::Mutex::new(None),
             last_2xx: std::sync::Mutex::new(None),
@@ -235,6 +243,12 @@ impl ActiveCall {
 
     fn last_2xx(&self) -> std::sync::MutexGuard<'_, Option<(u32, String)>> {
         self.last_2xx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn originate_refer(&self) -> std::sync::MutexGuard<'_, Option<message::Originate>> {
+        self.originate_refer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -428,6 +442,20 @@ pub fn build_in_dialog_request(
     branch: &str,
     extra_headers: &str,
 ) -> String {
+    build_in_dialog_request_with_body(method, dialog, cseq, local_addr, branch, extra_headers, "")
+}
+
+/// [`build_in_dialog_request`] with a body; `extra_headers` then carries its
+/// `Content-Type`.
+pub fn build_in_dialog_request_with_body(
+    method: &str,
+    dialog: &Dialog,
+    cseq: u32,
+    local_addr: SocketAddr,
+    branch: &str,
+    extra_headers: &str,
+    body: &str,
+) -> String {
     let mut msg = format!(
         "{method} {target} SIP/2.0\r\n\
          Via: SIP/2.0/UDP {local_ip}:{local_port};branch={branch};rport\r\n\
@@ -449,8 +477,44 @@ pub fn build_in_dialog_request(
         cid = dialog.call_id,
     ));
     msg.push_str(extra_headers);
-    msg.push_str("User-Agent: Aria-Gateway/0.1.0\r\nContent-Length: 0\r\n\r\n");
+    msg.push_str(&format!(
+        "User-Agent: Aria-Gateway/0.1.0\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    ));
     msg
+}
+
+/// A `refer` NOTIFY (RFC 3515 §2.4.4) on `dialog` reporting `sipfrag_status`
+/// of the referred action. The subscription `terminated` with the final one.
+fn build_refer_notify(
+    dialog: &Dialog,
+    cseq: u32,
+    local_addr: SocketAddr,
+    refer_cseq: u32,
+    sipfrag_status: (u16, &str),
+    contact: &str,
+) -> String {
+    let (code, reason) = sipfrag_status;
+    let state = if code >= 200 {
+        "terminated;reason=noresource"
+    } else {
+        "active;expires=60"
+    };
+    let extra = format!(
+        "Contact: <{contact}>\r\n\
+         Event: refer;id={refer_cseq}\r\n\
+         Subscription-State: {state}\r\n\
+         Content-Type: message/sipfrag;version=2.0\r\n"
+    );
+    build_in_dialog_request_with_body(
+        "NOTIFY",
+        dialog,
+        cseq,
+        local_addr,
+        &message::generate_branch(),
+        &extra,
+        &format!("SIP/2.0 {code} {reason}\r\n"),
+    )
 }
 
 /// Build a blind-transfer REFER (RFC 3515) on `dialog`.
@@ -1058,6 +1122,10 @@ pub struct EndedCallInfo {
     /// Who the call belonged to; kept so `/status` stays owner-only.
     #[serde(skip)]
     pub owner: CallOwner,
+    /// The call the PBX asked the app to place, when it did before the
+    /// dialog ended (the PBX hangs up right after its REFER).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub originate_refer: Option<message::Originate>,
 }
 
 /// Header on a PBX BYE that releases a device into "Hold for me".
@@ -1312,6 +1380,9 @@ impl HandoffManager {
         );
         active_call.local_sdp = rewritten_sdp;
         active_call.contact = contact_uri;
+        active_call.originate = IncomingCallExtras::from_invite(&call.invite_raw)
+            .allowing_originate(call.proxy_reg.read().await.can_originate())
+            .originate;
         active_call.invite_branch = Some(call.invite_branch);
         let (ack_tx, ack_rx) = oneshot::channel();
         *active_call.ack_wait() = Some((invite_cseq, ack_tx));
@@ -1418,7 +1489,8 @@ impl HandoffManager {
             message::extract_from_uri(&call.invite_raw).unwrap_or(("unknown".into(), "".into()));
         let caller_name = message::extract_display_name(&call.invite_raw);
 
-        let extras = IncomingCallExtras::from_invite(&call.invite_raw);
+        let extras = IncomingCallExtras::from_invite(&call.invite_raw)
+            .allowing_originate(call.proxy_reg.read().await.can_originate());
         Ok(CallOffer {
             call_token: call_token.to_string(),
             caller_uri: format!("{}@{}", caller_user, caller_domain),
@@ -1427,6 +1499,7 @@ impl HandoffManager {
             x_aria_move: extras.move_id,
             x_aria_hold_return: extras.hold_return_id,
             x_aria_hold_return_name: extras.hold_return_name,
+            x_aria_originate: extras.originate,
         })
     }
 
@@ -1590,6 +1663,7 @@ impl HandoffManager {
                     reason: "cancelled".to_string(),
                     ended_at: chrono::Utc::now(),
                     owner: CallOwner::Device(call.device_id),
+                    originate_refer: None,
                 },
             );
             return CancelOutcome::Cancelled {
@@ -1674,7 +1748,14 @@ impl HandoffManager {
             if let Some(call_id) = map.get(call_token) {
                 let active = self.active.read().await;
                 if let Some(call) = active.get(call_id) {
-                    return CallStatus::active(call.transfer_progress());
+                    let mut status = CallStatus::active(call.transfer_progress());
+                    if let CallStatus::Active {
+                        originate_refer, ..
+                    } = &mut status
+                    {
+                        *originate_refer = call.originate_refer().clone();
+                    }
+                    return status;
                 }
             }
         }
@@ -1707,6 +1788,71 @@ impl HandoffManager {
             .await
             .get(call_token)
             .map(|info| info.owner.clone())
+    }
+
+    /// Handle an in-dialog REFER from the PBX. The gateway takes one kind
+    /// only: a dialog the PBX started with `X-Aria-Originate`, whose
+    /// `Refer-To` user is exactly the marker's `to`. It answers 202, reports
+    /// the refer on its NOTIFYs (`100 Trying`, then `200 OK`, RFC 3515) and
+    /// records the target for the app (`originate_refer` in `/status`): the
+    /// app places the call itself, the gateway dials nothing.
+    ///
+    /// Returns whether it accepted. Any other REFER (an unmarked dialog, a
+    /// different target, a second one, another socket or dialog) gets no
+    /// answer from here, as before.
+    pub async fn handle_originate_refer(
+        &self,
+        call_id: &str,
+        refer: &str,
+        from: SocketAddr,
+        socket: &Arc<crate::sip::transport::SipSocket>,
+    ) -> anyhow::Result<bool> {
+        let notifies = {
+            let active = self.active.read().await;
+            let Some(call) = active
+                .get(call_id)
+                .filter(|c| c.owns_request(refer, socket))
+            else {
+                return Ok(false);
+            };
+            let Some(marker) = &call.originate else {
+                tracing::debug!(call_id = %call_id, "REFER on a dialog the PBX did not start to originate");
+                return Ok(false);
+            };
+            if message::refer_to_user(refer).as_deref() != Some(marker.to.as_str()) {
+                tracing::warn!(call_id = %call_id, "REFER target differs from the originate marker — not accepted");
+                return Ok(false);
+            }
+            {
+                let mut taken = call.originate_refer();
+                if taken.is_some() {
+                    return Ok(false);
+                }
+                *taken = Some(marker.clone());
+            }
+            let local_addr = call.proxy_reg.read().await.local_addr;
+            let refer_cseq = cseq_number(refer).unwrap_or(0);
+            [(100, "Trying"), (200, "OK")].map(|status| {
+                build_refer_notify(
+                    &call.dialog,
+                    call.next_cseq(),
+                    local_addr,
+                    refer_cseq,
+                    status,
+                    &gateway_contact(local_addr),
+                )
+            })
+        };
+
+        if let Some(resp) = message::build_simple_response(refer, 202, "Accepted") {
+            self.uas.remember(socket, refer, &resp, from);
+            socket.send_to(resp.as_bytes(), from).await?;
+        }
+        tracing::info!(call_id = %call_id, "REFER for an originate call accepted — the app places the call");
+        for notify in notifies {
+            socket.send_to(notify.as_bytes(), from).await?;
+        }
+        Ok(true)
     }
 
     /// Handle an incoming BYE from the PBX for an active call.
@@ -1773,6 +1919,7 @@ impl HandoffManager {
                         reason: reason.to_string(),
                         ended_at: chrono::Utc::now(),
                         owner: call.owner.clone(),
+                        originate_refer: call.originate_refer().clone(),
                     },
                 );
             }
@@ -1919,6 +2066,7 @@ impl HandoffManager {
                             reason: reason.to_string(),
                             ended_at: chrono::Utc::now(),
                             owner: call.owner.clone(),
+                            originate_refer: call.originate_refer().clone(),
                         },
                     );
                 }
@@ -2661,6 +2809,10 @@ pub struct CallOffer {
     pub x_aria_hold_return: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x_aria_hold_return_name: Option<String>,
+    /// The INVITE's `X-Aria-Originate` when the PBX asks the app to place a
+    /// call: `{"id": <uuid>, "to": <destination>}`. Omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x_aria_originate: Option<message::Originate>,
 }
 
 impl CallStatus {
@@ -2673,6 +2825,7 @@ impl CallStatus {
         Self::Active {
             transfer,
             transfer_code,
+            originate_refer: None,
         }
     }
 }
@@ -2692,6 +2845,11 @@ pub enum CallStatus {
         /// SIP status of a failed transfer (408 if it never reported).
         #[serde(skip_serializing_if = "Option::is_none")]
         transfer_code: Option<u16>,
+        /// Set once the PBX REFERred the call to the destination it
+        /// announced in `x_aria_originate`: `{"id", "to"}`. The app places
+        /// the outgoing call itself.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        originate_refer: Option<message::Originate>,
     },
     #[serde(rename = "ended")]
     Ended(EndedCallInfo),

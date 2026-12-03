@@ -180,6 +180,12 @@ struct ApnsPayload {
     /// Who is back (the business name from `X-Aria-Hold-Return-Name`).
     #[serde(rename = "holdReturnName", skip_serializing_if = "Option::is_none")]
     hold_return_name: Option<String>,
+    /// The PBX's `X-Aria-Originate` id: the app is asked to place a call.
+    #[serde(rename = "originateId", skip_serializing_if = "Option::is_none")]
+    originate_id: Option<String>,
+    /// Where the app is asked to call.
+    #[serde(rename = "originateTo", skip_serializing_if = "Option::is_none")]
+    originate_to: Option<String>,
 }
 
 /// What the PBX's INVITE adds beyond the caller: the headers the gateway
@@ -192,9 +198,22 @@ pub struct IncomingCallExtras {
     pub hold_return_id: Option<String>,
     /// `X-Aria-Hold-Return-Name`, cleaned and capped.
     pub hold_return_name: Option<String>,
+    /// `X-Aria-Originate`: the PBX asks the device to place a call to a
+    /// number. Parsed strictly; an INVITE with a malformed one has none.
+    pub originate: Option<message::Originate>,
 }
 
 impl IncomingCallExtras {
+    /// Honor the originate marker only when `allowed` (the device registered
+    /// with `originate: true`); otherwise the INVITE is an ordinary call.
+    #[must_use]
+    pub fn allowing_originate(mut self, allowed: bool) -> Self {
+        if !allowed {
+            self.originate = None;
+        }
+        self
+    }
+
     pub fn from_invite(raw: &str) -> Self {
         let present = |name: &str| message::extract_header(raw, name).filter(|v| !v.is_empty());
         Self {
@@ -203,6 +222,7 @@ impl IncomingCallExtras {
             hold_return_name: message::extract_header(raw, "X-Aria-Hold-Return-Name")
                 .map(|n| message::clean_header_text(&n, message::HOLD_RETURN_NAME_MAX))
                 .filter(|n| !n.is_empty()),
+            originate: message::parse_originate(raw),
         }
     }
 }
@@ -785,7 +805,8 @@ impl PushManager {
 /// The VoIP push body for an incoming call. With `extras.move_id` (the
 /// INVITE's `X-Aria-Move`) the push also carries `moveId` and `moveFrom`, so
 /// the app can tell a call moved here from a new one; the hold-return values
-/// ride along the same way.
+/// ride along the same way, and `extras.originate` (the INVITE's
+/// `X-Aria-Originate`) adds `originateId` and `originateTo`.
 fn apns_payload(
     call_token: &str,
     caller_uri: &str,
@@ -809,6 +830,8 @@ fn apns_payload(
         move_from: extras.move_id.as_ref().map(|_| display.to_string()),
         hold_return_id: extras.hold_return_id.clone(),
         hold_return_name: extras.hold_return_name.clone(),
+        originate_id: extras.originate.as_ref().map(|o| o.id.clone()),
+        originate_to: extras.originate.as_ref().map(|o| o.to.clone()),
     }
 }
 
@@ -836,6 +859,10 @@ fn fcm_data(
     if let Some(name) = &extras.hold_return_name {
         data.insert("holdReturnName".into(), name.as_str().into());
     }
+    if let Some(o) = &extras.originate {
+        data.insert("originateId".into(), o.id.as_str().into());
+        data.insert("originateTo".into(), o.to.as_str().into());
+    }
     data
 }
 
@@ -849,6 +876,7 @@ pub(crate) fn test_device(id: &str, platform: &str) -> DeviceRecord {
         push_token: format!("push-{id}"),
         bundle_id: None,
         alert_token: None,
+        originate: false,
         sip_username: "1001".into(),
         sip_password: "pw".into(),
         sip_domain: "pbx.example.com".into(),
@@ -1220,5 +1248,38 @@ mod tests {
         assert_eq!(moved["moveId"], "m-1");
         assert_eq!(moved["moveFrom"], "Bob");
         assert_eq!(moved["type"], "incoming_call");
+    }
+
+    #[test]
+    fn push_payloads_carry_originate_only_for_a_marked_invite() {
+        const ID: &str = "0b9f3a52-6c1e-4d57-8f0a-3f6f1c2d9e41";
+        let raw = format!(
+            "INVITE sip:a@b SIP/2.0\r\nSubject: Click to call\r\nX-Aria-Originate: {ID};to=+15551234567\r\n\r\n"
+        );
+        let extras = IncomingCallExtras::from_invite(&raw);
+        let apns =
+            serde_json::to_value(apns_payload("t", "2000@pbx", Some("Bob"), &extras)).unwrap();
+        assert_eq!(apns["originateId"], ID);
+        assert_eq!(apns["originateTo"], "+15551234567");
+        assert!(apns.get("moveId").is_none());
+        let fcm = fcm_data("t", "2000@pbx", Some("Bob"), &extras);
+        assert_eq!(fcm["originateId"], ID);
+        assert_eq!(fcm["originateTo"], "+15551234567");
+        assert_eq!(fcm["type"], "incoming_call");
+
+        // No marker, or a malformed one: an ordinary call without the fields.
+        for raw in [
+            "INVITE sip:a@b SIP/2.0\r\n\r\n".to_string(),
+            format!("INVITE sip:a@b SIP/2.0\r\nX-Aria-Originate: {ID};to=12x\r\n\r\n"),
+            format!("INVITE sip:a@b SIP/2.0\r\nX-Aria-Originate: {ID}\r\n\r\n"),
+        ] {
+            let extras = IncomingCallExtras::from_invite(&raw);
+            assert!(extras.originate.is_none(), "{raw}");
+            let apns =
+                serde_json::to_value(apns_payload("t", "2000@pbx", Some("Bob"), &extras)).unwrap();
+            assert!(apns.get("originateId").is_none() && apns.get("originateTo").is_none());
+            let fcm = fcm_data("t", "2000@pbx", Some("Bob"), &extras);
+            assert!(!fcm.contains_key("originateId") && !fcm.contains_key("originateTo"));
+        }
     }
 }

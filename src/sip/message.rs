@@ -158,18 +158,106 @@ pub fn instance_urn(device_id: &str) -> String {
     format!("urn:uuid:{device_id}")
 }
 
+/// The feature tag a REGISTER's Contact carries when the app can place a
+/// call itself on the PBX's request (see [`parse_originate`]). The PBX marks
+/// the binding `can_place_calls` only when it sees it.
+pub const ARIA_REFER_TAG: &str = "+aria-refer";
+
 /// The Contact header value of a REGISTER: the gateway's address with its
-/// RFC 5626 `+sip.instance` and `reg-id`.
+/// RFC 5626 `+sip.instance` and `reg-id`, and `+aria-refer` for an app that
+/// declared it can originate.
 pub fn register_contact(
     username: &str,
     local_ip: &str,
     local_port: u16,
     transport: &str,
     instance: &str,
+    originate: bool,
 ) -> String {
+    let refer = if originate {
+        format!(";{ARIA_REFER_TAG}")
+    } else {
+        String::new()
+    };
     format!(
-        "<sip:{username}@{local_ip}:{local_port};transport={transport}>;+sip.instance=\"<{instance}>\";reg-id={REG_ID}"
+        "<sip:{username}@{local_ip}:{local_port};transport={transport}>;+sip.instance=\"<{instance}>\";reg-id={REG_ID}{refer}"
     )
+}
+
+/// What the PBX's `X-Aria-Originate` header asks of a device: place a call
+/// to `to` (the PBX's call is `id`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Originate {
+    /// The PBX's call id (a UUID, lowercase).
+    pub id: String,
+    /// The destination: an optional `+` and 1 to 32 digits.
+    pub to: String,
+}
+
+/// Whether the header section of `msg` (up to its first blank line) holds a
+/// CR or LF that is not part of a CRLF. `header_fields` splits on a bare LF,
+/// so such a byte inside a value (a display name, say) could forge a header.
+fn has_bare_line_break(msg: &str) -> bool {
+    let section = msg.split_once("\r\n\r\n").map_or(msg, |(head, _)| head);
+    let b = section.as_bytes();
+    b.iter().enumerate().any(|(i, &c)| match c {
+        b'\n' => i == 0 || b[i - 1] != b'\r',
+        b'\r' => b.get(i + 1) != Some(&b'\n'),
+        _ => false,
+    })
+}
+
+/// The most digits of a destination the gateway passes on.
+pub const ORIGINATE_TO_MAX_DIGITS: usize = 32;
+
+/// Parse a message's `X-Aria-Originate` header, `<uuid>;to=<+?digits{1,32}>`,
+/// strictly. Anything else (a second header, whitespace inside, extra
+/// parameters, a UUID in another spelling, a letter or control character in
+/// the destination) is `None`, and the INVITE is an ordinary call.
+pub fn parse_originate(msg: &str) -> Option<Originate> {
+    if has_bare_line_break(msg) {
+        return None;
+    }
+    let mut all = extract_all_headers(msg, "X-Aria-Originate");
+    if all.len() != 1 {
+        return None;
+    }
+    let value = all.remove(0);
+    let (id, rest) = value.trim().split_once(';')?;
+    let to = rest.strip_prefix("to=")?;
+    let digits = to.strip_prefix('+').unwrap_or(to);
+    let id_ok = id.len() == 36
+        && id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        });
+    let to_ok = (1..=ORIGINATE_TO_MAX_DIGITS).contains(&digits.len())
+        && digits.bytes().all(|b| b.is_ascii_digit());
+    (id_ok && to_ok).then(|| Originate {
+        id: id.to_ascii_lowercase(),
+        to: to.to_string(),
+    })
+}
+
+/// The user part of a message's `Refer-To` (`<sip:+1555@pbx>`, with or
+/// without brackets or URI parameters), or `None` when it is not a
+/// `sip:`/`sips:` URI.
+pub fn refer_to_user(msg: &str) -> Option<String> {
+    if has_bare_line_break(msg) {
+        return None;
+    }
+    let value = extract_header(msg, "Refer-To")?;
+    let uri = match (value.find('<'), value.rfind('>')) {
+        (Some(a), Some(b)) if a < b => &value[a + 1..b],
+        (None, None) => value.split(';').next().unwrap_or_default().trim(),
+        _ => return None,
+    };
+    let rest = uri
+        .strip_prefix("sip:")
+        .or_else(|| uri.strip_prefix("sips:"))?;
+    let (user, _host) = rest.split_once('@')?;
+    let user = user.split(';').next().unwrap_or_default();
+    (!user.is_empty()).then(|| user.to_string())
 }
 
 /// Build an OPTIONS ping to `target` for the health check.
@@ -231,11 +319,14 @@ pub fn build_register(
     expires: u32,
     instance: &str,
     platform: &str,
+    originate: bool,
 ) -> String {
     let branch = generate_branch();
     let ua = register_user_agent(platform);
     let tp = transport.to_uppercase();
-    let contact = register_contact(username, local_ip, local_port, transport, instance);
+    let contact = register_contact(
+        username, local_ip, local_port, transport, instance, originate,
+    );
 
     let mut msg = format!(
         "REGISTER sip:{registrar} SIP/2.0\r\n\
@@ -562,7 +653,7 @@ mod tests {
     #[test]
     fn register_contact_carries_instance_and_reg_id() {
         let inst = instance_urn("dev1");
-        let c = register_contact("1001", "10.0.0.5", 5070, "udp", &inst);
+        let c = register_contact("1001", "10.0.0.5", 5070, "udp", &inst, false);
         assert_eq!(
             c,
             format!("<sip:1001@10.0.0.5:5070;transport=udp>;+sip.instance=\"<{inst}>\";reg-id=1")
@@ -581,11 +672,163 @@ mod tests {
             3600,
             &inst,
             "android",
+            false,
         );
         assert!(msg.contains(&format!("Contact: {c}\r\n")));
         assert!(msg.contains("User-Agent: Aria-Gateway/0.1.0 (android)\r\n"));
         assert_eq!(register_user_agent("tablet"), "Aria-Gateway/0.1.0");
         assert!(msg.contains("Supported: outbound, path\r\n"));
+    }
+
+    #[test]
+    fn the_aria_refer_tag_is_on_the_contact_only_when_the_app_can_originate() {
+        let inst = instance_urn("dev-1");
+        let plain = register_contact("1001", "10.0.0.5", 5070, "udp", &inst, false);
+        assert!(!plain.contains("aria-refer"), "{plain}");
+        let marked = register_contact("1001", "10.0.0.5", 5070, "udp", &inst, true);
+        assert!(marked.ends_with(";reg-id=1;+aria-refer"), "{marked}");
+        let reg = |originate| {
+            build_register(
+                "1001", "pbx", "pbx", "10.0.0.5", 5070, "udp", "cid", 1, "tag", None, 3600, &inst,
+                "ios", originate,
+            )
+        };
+        assert!(!reg(false).contains("aria-refer"));
+        assert!(reg(true).contains(&format!("Contact: {marked}\r\n")));
+    }
+
+    const OID: &str = "0b9f3a52-6c1e-4d57-8f0a-3f6f1c2d9e41";
+
+    fn originate_of(value: &str) -> Option<Originate> {
+        parse_originate(&format!(
+            "INVITE sip:a@b SIP/2.0\r\nX-Aria-Originate: {value}\r\n\r\n"
+        ))
+    }
+
+    #[test]
+    fn a_valid_originate_marker_is_parsed() {
+        let o = originate_of(&format!("{OID};to=+15551234567")).unwrap();
+        assert_eq!((o.id.as_str(), o.to.as_str()), (OID, "+15551234567"));
+        assert_eq!(originate_of(&format!("{OID};to=1002")).unwrap().to, "1002");
+        // The widest destination and an upper-case id.
+        let wide = "9".repeat(32);
+        assert_eq!(originate_of(&format!("{OID};to={wide}")).unwrap().to, wide);
+        let upper = originate_of(&format!("{};to=1", OID.to_uppercase())).unwrap();
+        assert_eq!(upper.id, OID);
+        // Surrounding whitespace is trimmed with the header value.
+        assert!(originate_of(&format!("  {OID};to=1  ")).is_some());
+    }
+
+    #[test]
+    fn a_malformed_originate_marker_is_not_one() {
+        let too_long = "9".repeat(33);
+        let bad = [
+            String::new(),
+            OID.to_string(),
+            format!("{OID};to="),
+            format!("{OID};to=+"),
+            format!("{OID};to={too_long}"),
+            format!("{OID};to=+{too_long}"),
+            format!("{OID};to=++1"),
+            format!("{OID};to=12a"),
+            format!("{OID};to=1 2"),
+            format!("{OID} ;to=1"),
+            format!("{OID}; to=1"),
+            format!("{OID};to=1;x=y"),
+            format!("{OID};TO=1"),
+            format!("{OID};to=*97"),
+            format!("{OID};to=1002@evil.example"),
+            format!("{OID};to=<1>"),
+            format!("{OID};to=1,{OID};to=2"),
+            "not-a-uuid;to=1".to_string(),
+            format!("{{{OID}}};to=1"),
+            format!("urn:uuid:{OID};to=1"),
+            OID.replace('-', "") + ";to=1",
+            format!("{}z;to=1", &OID[..35]),
+            format!("{OID};to=\u{661}"),
+        ];
+        for v in bad {
+            assert!(originate_of(&v).is_none(), "accepted {v:?}");
+        }
+    }
+
+    #[test]
+    fn originate_marker_injection_characters_never_get_through() {
+        // A header cannot carry a line break, so an attempt to smuggle one
+        // in either splits it into another header or fails to parse.
+        for tail in [
+            "1\r\nX-Evil: 1",
+            "1\"",
+            "1;\"x",
+            "1\u{0}",
+            "1\t",
+            "1\\",
+            "1'",
+            "1%0d%0a",
+        ] {
+            let raw =
+                format!("INVITE sip:a@b SIP/2.0\r\nX-Aria-Originate: {OID};to={tail}\r\n\r\n");
+            assert!(
+                parse_originate(&raw).is_none_or(|o| o.to == "1"),
+                "{tail:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bare_line_break_anywhere_in_the_headers_voids_the_marker() {
+        let ok = format!("INVITE sip:a@b SIP/2.0\r\nX-Aria-Originate: {OID};to=1\r\n\r\n");
+        assert!(parse_originate(&ok).is_some());
+        // A forged header inside a display name, with LF or with CR.
+        for br in ["\n", "\r"] {
+            let forged = format!(
+                "INVITE sip:a@b SIP/2.0\r\nFrom: \"Bob{br}X-Aria-Originate: {OID};to=19005551212{br}X-Pad: \" <sip:b@c>;tag=1\r\n\r\n"
+            );
+            assert!(parse_originate(&forged).is_none(), "{br:?}");
+            // In another header's value, the real marker present too.
+            let other = format!(
+                "INVITE sip:a@b SIP/2.0\r\nSubject: x{br}y\r\nX-Aria-Originate: {OID};to=1\r\n\r\n"
+            );
+            assert!(parse_originate(&other).is_none(), "{br:?}");
+        }
+        // A bare line break in the body is not the headers' business.
+        let body =
+            format!("INVITE sip:a@b SIP/2.0\r\nX-Aria-Originate: {OID};to=1\r\n\r\nv=0\nx\r");
+        assert!(parse_originate(&body).is_some());
+        let refer = |v: &str| {
+            refer_to_user(&format!(
+                "REFER sip:a SIP/2.0\r\nRefer-To: <sip:1002@pbx>\r\n{v}\r\n\r\n"
+            ))
+        };
+        assert_eq!(refer("X-A: b").as_deref(), Some("1002"));
+        assert_eq!(refer("X-A: b\nRefer-To: <sip:911@pbx>"), None);
+        assert_eq!(refer("X-A: b\rc"), None);
+    }
+
+    #[test]
+    fn two_originate_headers_are_not_a_marker() {
+        let raw = format!(
+            "INVITE sip:a@b SIP/2.0\r\nX-Aria-Originate: {OID};to=1\r\nX-Aria-Originate: {OID};to=2\r\n\r\n"
+        );
+        assert!(parse_originate(&raw).is_none());
+        assert!(parse_originate("INVITE sip:a@b SIP/2.0\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn the_refer_to_user_is_read_from_the_uri() {
+        let user =
+            |v: &str| refer_to_user(&format!("REFER sip:a SIP/2.0\r\nRefer-To: {v}\r\n\r\n"));
+        assert_eq!(
+            user("<sip:+15551234567@pbx.example.com>").as_deref(),
+            Some("+15551234567")
+        );
+        assert_eq!(user("<sips:1002@pbx;user=phone>").as_deref(), Some("1002"));
+        assert_eq!(user("\"Bob\" <sip:1002;x=y@pbx>").as_deref(), Some("1002"));
+        assert_eq!(user("sip:1002@pbx").as_deref(), Some("1002"));
+        assert_eq!(user("<tel:1002>"), None);
+        assert_eq!(user("<sip:pbx.example.com>"), None);
+        assert_eq!(user("<sip:@pbx>"), None);
+        assert_eq!(user("<sip:1002@pbx"), None);
     }
 
     #[test]
