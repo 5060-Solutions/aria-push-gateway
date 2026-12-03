@@ -327,6 +327,10 @@ struct RegisterDeviceRequest {
     /// `DeviceRecord::alert_token`.
     #[serde(default)]
     alert_token: Option<String>,
+    /// The app places a call itself when the PBX asks (it handles
+    /// `x_aria_originate` and `originate_refer`). Older builds omit it.
+    #[serde(default)]
+    originate: bool,
     sip_username: String,
     sip_password: String,
     sip_domain: String,
@@ -412,6 +416,7 @@ async fn register_device(
         push_token: req.push_token,
         bundle_id: req.bundle_id,
         alert_token: req.alert_token.filter(|t| !t.is_empty()),
+        originate: req.originate,
         sip_username: req.sip_username,
         sip_password: req.sip_password,
         sip_domain: req.sip_domain,
@@ -1103,6 +1108,7 @@ mod tests {
                     push_token: push_token.into(),
                     bundle_id: None,
                     alert_token: None,
+                    originate: false,
                     sip_username: sip_username.into(),
                     sip_password: "pw".into(),
                     sip_domain: "pbx.example.com".into(),
@@ -1696,6 +1702,133 @@ Content-Length: 0\r\n\r\n";
         json["device_id"].as_str().unwrap().to_string()
     }
 
+    /// `POST /v1/devices` with `extra` merged into the body, and the
+    /// REGISTER the PBX then receives.
+    async fn register_with(
+        app: &TestApp,
+        user: &str,
+        push_token: &str,
+        extra: serde_json::Value,
+        pbx: &tokio::net::UdpSocket,
+    ) -> String {
+        let jwt = auth::create_token(user, JWT_SECRET, 3600).unwrap();
+        let mut body = serde_json::json!({
+            "platform": "android",
+            "push_token": push_token,
+            "sip_username": "1001",
+            "sip_password": "pw",
+            "sip_domain": "pbx.example.com",
+            "sip_registrar": "127.0.0.1",
+            "sip_port": pbx.local_addr().unwrap().port(),
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (status, resp) = app
+            .send(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/devices")
+                    .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+        let register = recv_text(pbx).await;
+        assert!(register.starts_with("REGISTER "), "{register}");
+        register
+    }
+
+    #[tokio::test]
+    async fn the_register_contact_carries_aria_refer_only_for_an_app_that_declares_originate() {
+        let app = test_app(Some(ISSUER_KEY)).await;
+        let pbx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let contact =
+            |register: &str| crate::sip::message::extract_header(register, "Contact").unwrap();
+
+        // An older build sends nothing: unmarked.
+        let old = register_with(&app, "bob", "tok-old", serde_json::json!({}), &pbx).await;
+        assert!(!contact(&old).contains("aria-refer"), "{old}");
+        let explicit_false = register_with(
+            &app,
+            "carol",
+            "tok-no",
+            serde_json::json!({"originate": false}),
+            &pbx,
+        )
+        .await;
+        assert!(!contact(&explicit_false).contains("aria-refer"));
+
+        let new = register_with(
+            &app,
+            "dave",
+            "tok-new",
+            serde_json::json!({"originate": true}),
+            &pbx,
+        )
+        .await;
+        assert!(contact(&new).ends_with(";+aria-refer"), "{new}");
+        assert!(contact(&new).contains("+sip.instance="));
+
+        // The flag is stored, so a refresh (and a restart) keeps it.
+        let stored = app.db.list_active_devices_for_user("dave").await.unwrap();
+        assert!(stored[0].originate && stored[0].sip_config().originate);
+        let stored = app.db.list_active_devices_for_user("bob").await.unwrap();
+        assert!(!stored[0].originate);
+
+        // A non-boolean is a bad request.
+        let jwt = auth::create_token("erin", JWT_SECRET, 3600).unwrap();
+        let (status, _) = app
+            .send(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/devices")
+                    .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "platform": "android", "push_token": "t", "sip_username": "1001",
+                            "sip_password": "pw", "sip_domain": "pbx.example.com",
+                            "originate": "yes"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await;
+        assert!(status.is_client_error());
+    }
+
+    #[tokio::test]
+    async fn the_call_offer_carries_the_originate_marker_over_http() {
+        let app = test_app(Some(ISSUER_KEY)).await;
+        app.add_device("bob-dev", "bob", true).await;
+        let id = "0b9f3a52-6c1e-4d57-8f0a-3f6f1c2d9e41";
+        let invite = INVITE.replace(
+            "Content-Length",
+            &format!("Subject: Click to call\r\nX-Aria-Originate: {id};to=+15551234567\r\nContent-Length"),
+        );
+        let (_pbx, token) = pending_call_with(&app, "bob-dev", &invite).await;
+        let (status, body) = app
+            .call(Method::GET, &format!("/v1/calls/{token}"), "bob")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let offer: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            offer["x_aria_originate"],
+            serde_json::json!({"id": id, "to": "+15551234567"})
+        );
+
+        let (_pbx2, plain_token) = pending_call_for(&app, "bob-dev").await;
+        let (_, body) = app
+            .call(Method::GET, &format!("/v1/calls/{plain_token}"), "bob")
+            .await;
+        let plain: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(plain.get("x_aria_originate").is_none());
+    }
+
     #[tokio::test]
     async fn registering_never_deactivates_another_users_devices() {
         let app = test_app(Some(ISSUER_KEY)).await;
@@ -1824,6 +1957,7 @@ Content-Length: 0\r\n\r\n";
                 push_token: format!("push-{id}"),
                 bundle_id: None,
                 alert_token: None,
+                originate: false,
                 sip_username: "1001".into(),
                 sip_password: "stored-pw".into(),
                 sip_domain: "pbx.example.com".into(),

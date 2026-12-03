@@ -21,6 +21,9 @@ pub struct DeviceRecord {
     /// `push_token`; on Android the same FCM token serves both. `None` for an
     /// app that has not sent one.
     pub alert_token: Option<String>,
+    /// The app can place a call itself when the PBX asks (`originate` at
+    /// registration). Its REGISTER Contact then carries `+aria-refer`.
+    pub originate: bool,
 
     // SIP credentials (encrypted at rest in production)
     pub sip_username: String,
@@ -50,6 +53,7 @@ impl DeviceRecord {
             auth_username: self.sip_auth_username.clone(),
             display_name: self.sip_display_name.clone(),
             platform: self.platform.clone(),
+            originate: self.originate,
         }
     }
 }
@@ -126,6 +130,18 @@ impl Database {
                 .await?;
         }
 
+        // Added with originate-from-device: older apps stay unmarked.
+        let has_originate: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('devices') WHERE name = 'originate'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if has_originate == 0 {
+            sqlx::query("ALTER TABLE devices ADD COLUMN originate BOOLEAN NOT NULL DEFAULT FALSE")
+                .execute(&self.pool)
+                .await?;
+        }
+
         Ok(())
     }
 
@@ -133,14 +149,15 @@ impl Database {
         sqlx::query(
             r#"
             INSERT INTO devices (
-                id, user_id, platform, push_token, bundle_id, alert_token,
+                id, user_id, platform, push_token, bundle_id, alert_token, originate,
                 sip_username, sip_password, sip_domain, sip_registrar,
                 sip_transport, sip_port, sip_auth_username, sip_display_name,
                 active, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 push_token = excluded.push_token,
                 alert_token = excluded.alert_token,
+                originate = excluded.originate,
                 sip_username = excluded.sip_username,
                 sip_password = excluded.sip_password,
                 sip_domain = excluded.sip_domain,
@@ -159,6 +176,7 @@ impl Database {
         .bind(&device.push_token)
         .bind(&device.bundle_id)
         .bind(&device.alert_token)
+        .bind(device.originate)
         .bind(&device.sip_username)
         .bind(&device.sip_password)
         .bind(&device.sip_domain)

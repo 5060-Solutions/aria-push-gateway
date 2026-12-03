@@ -224,6 +224,59 @@ The gateway's source IP is all the PBX sees for a mobile device; apps report
 nearness through the PBX API (`/me/devices/current/proximity`), so the gateway
 does nothing for it.
 
+## Place a call from the app (originate)
+
+When a person asks the PBX (`POST /api/v1/me/calls`) to place a call from one
+of their devices, the PBX INVITEs that device's registration with inactive
+media, `Subject: Click to call` and
+
+```
+X-Aria-Originate: <call_id>;to=<destination>
+```
+
+then, once the app has answered, sends an in-dialog REFER to the destination
+and a BYE. The app then places an ordinary outgoing call itself
+(`POST /v1/calls`). Only a device that registered with `"originate": true`
+(Contact `;+aria-refer`) is sent one.
+
+**Marker.** `call_id` is a UUID (hyphenated, any case, passed on lowercase);
+`destination` is an optional `+` and 1 to 32 ASCII digits. The match is strict:
+a second header, whitespace inside, other parameters, a letter or a longer
+destination make the INVITE an ordinary call, without any originate field. The
+marker is read only from a message that passed the source check every SIP
+message from the PBX goes through (only the registrar's resolved addresses and
+the operator allowlist are accepted; anything else is dropped before parsing),
+so a marker from another source never takes effect.
+
+- VoIP push (APNs body, FCM `data`): `originateId` and `originateTo`, beside
+  `callToken`, `callerUri`, `callerName`. Omitted for an ordinary call.
+- `GET /v1/calls/{token}` (the call offer): `"x_aria_originate": {"id":
+  "<uuid>", "to": "<destination>"}`, omitted otherwise.
+
+**REFER.** The app speaks no SIP itself: the gateway is the SIP endpoint and
+answers the PBX. An in-dialog REFER is accepted only when the dialog was
+started by a marked INVITE the app accepted, the REFER arrives on that dialog
+from the PBX, and the user part of its `Refer-To` equals the marker's `to`
+exactly. The gateway answers `202 Accepted` and sends two `refer` NOTIFYs
+(RFC 3515) with `Event: refer;id=<REFER CSeq>` and a `message/sipfrag` body:
+`SIP/2.0 100 Trying` (`Subscription-State: active;expires=60`), then `SIP/2.0
+200 OK` (`terminated;reason=noresource`). The final status means the gateway
+handed the target to the app; it does not wait for the app's call. Only one
+REFER per dialog is accepted. Every other REFER (unmarked dialog, other target,
+a repeat, another dialog) gets no answer, as before.
+
+The app learns the target by polling `GET /v1/calls/{token}/status` (the
+gateway has no event channel):
+
+```json
+{"status": "active", "originate_refer": {"id": "<uuid>", "to": "<destination>"}}
+```
+
+The PBX hangs up right after the REFER, so the same field is on the ended
+status (`{"status": "ended", "reason": "bye_from_remote", "ended_at": "...",
+"originate_refer": {...}}`) for the usual two minutes. The app places the call
+to `to` once it sees `originate_refer`.
+
 ## Hold for me
 
 When a held call's far party is back, the PBX INVITEs the user's devices with
@@ -366,9 +419,18 @@ re-registration fails.
   "sip_registrar": "pbx.example.com",
   "sip_transport": "udp",
   "sip_port": 5060,
-  "sip_display_name": "Alice"
+  "sip_display_name": "Alice",
+  "originate": true
 }
 ```
+
+`originate` is optional (boolean, default `false`): set it only when the app
+handles a PBX request to place a call (see [Place a call from the
+app](#place-a-call-from-the-app-originate)). It is stored with the device. Only
+then does the gateway add the Contact feature tag `;+aria-refer` to that
+device's REGISTER, which is how the PBX learns the device can do it; an older
+build that omits the field stays unmarked. A value that is not a boolean is
+`400`.
 
 `alert_token` is optional: the token for ordinary notifications (text
 messages). On iOS it is the regular APNs device token, which is not the PushKit
