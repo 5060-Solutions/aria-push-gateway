@@ -194,6 +194,19 @@ pub struct Originate {
     pub to: String,
 }
 
+/// Whether the header section of `msg` (up to its first blank line) holds a
+/// CR or LF that is not part of a CRLF. `header_fields` splits on a bare LF,
+/// so such a byte inside a value (a display name, say) could forge a header.
+fn has_bare_line_break(msg: &str) -> bool {
+    let section = msg.split_once("\r\n\r\n").map_or(msg, |(head, _)| head);
+    let b = section.as_bytes();
+    b.iter().enumerate().any(|(i, &c)| match c {
+        b'\n' => i == 0 || b[i - 1] != b'\r',
+        b'\r' => b.get(i + 1) != Some(&b'\n'),
+        _ => false,
+    })
+}
+
 /// The most digits of a destination the gateway passes on.
 pub const ORIGINATE_TO_MAX_DIGITS: usize = 32;
 
@@ -202,6 +215,9 @@ pub const ORIGINATE_TO_MAX_DIGITS: usize = 32;
 /// parameters, a UUID in another spelling, a letter or control character in
 /// the destination) is `None`, and the INVITE is an ordinary call.
 pub fn parse_originate(msg: &str) -> Option<Originate> {
+    if has_bare_line_break(msg) {
+        return None;
+    }
     let mut all = extract_all_headers(msg, "X-Aria-Originate");
     if all.len() != 1 {
         return None;
@@ -227,6 +243,9 @@ pub fn parse_originate(msg: &str) -> Option<Originate> {
 /// without brackets or URI parameters), or `None` when it is not a
 /// `sip:`/`sips:` URI.
 pub fn refer_to_user(msg: &str) -> Option<String> {
+    if has_bare_line_break(msg) {
+        return None;
+    }
     let value = extract_header(msg, "Refer-To")?;
     let uri = match (value.find('<'), value.rfind('>')) {
         (Some(a), Some(b)) if a < b => &value[a + 1..b],
@@ -754,6 +773,36 @@ mod tests {
                 "{tail:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_bare_line_break_anywhere_in_the_headers_voids_the_marker() {
+        let ok = format!("INVITE sip:a@b SIP/2.0\r\nX-Aria-Originate: {OID};to=1\r\n\r\n");
+        assert!(parse_originate(&ok).is_some());
+        // A forged header inside a display name, with LF or with CR.
+        for br in ["\n", "\r"] {
+            let forged = format!(
+                "INVITE sip:a@b SIP/2.0\r\nFrom: \"Bob{br}X-Aria-Originate: {OID};to=19005551212{br}X-Pad: \" <sip:b@c>;tag=1\r\n\r\n"
+            );
+            assert!(parse_originate(&forged).is_none(), "{br:?}");
+            // In another header's value, the real marker present too.
+            let other = format!(
+                "INVITE sip:a@b SIP/2.0\r\nSubject: x{br}y\r\nX-Aria-Originate: {OID};to=1\r\n\r\n"
+            );
+            assert!(parse_originate(&other).is_none(), "{br:?}");
+        }
+        // A bare line break in the body is not the headers' business.
+        let body =
+            format!("INVITE sip:a@b SIP/2.0\r\nX-Aria-Originate: {OID};to=1\r\n\r\nv=0\nx\r");
+        assert!(parse_originate(&body).is_some());
+        let refer = |v: &str| {
+            refer_to_user(&format!(
+                "REFER sip:a SIP/2.0\r\nRefer-To: <sip:1002@pbx>\r\n{v}\r\n\r\n"
+            ))
+        };
+        assert_eq!(refer("X-A: b").as_deref(), Some("1002"));
+        assert_eq!(refer("X-A: b\nRefer-To: <sip:911@pbx>"), None);
+        assert_eq!(refer("X-A: b\rc"), None);
     }
 
     #[test]

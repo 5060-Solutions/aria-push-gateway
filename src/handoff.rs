@@ -1380,7 +1380,9 @@ impl HandoffManager {
         );
         active_call.local_sdp = rewritten_sdp;
         active_call.contact = contact_uri;
-        active_call.originate = IncomingCallExtras::from_invite(&call.invite_raw).originate;
+        active_call.originate = IncomingCallExtras::from_invite(&call.invite_raw)
+            .allowing_originate(call.proxy_reg.read().await.can_originate())
+            .originate;
         active_call.invite_branch = Some(call.invite_branch);
         let (ack_tx, ack_rx) = oneshot::channel();
         *active_call.ack_wait() = Some((invite_cseq, ack_tx));
@@ -1487,7 +1489,8 @@ impl HandoffManager {
             message::extract_from_uri(&call.invite_raw).unwrap_or(("unknown".into(), "".into()));
         let caller_name = message::extract_display_name(&call.invite_raw);
 
-        let extras = IncomingCallExtras::from_invite(&call.invite_raw);
+        let extras = IncomingCallExtras::from_invite(&call.invite_raw)
+            .allowing_originate(call.proxy_reg.read().await.can_originate());
         Ok(CallOffer {
             call_token: call_token.to_string(),
             caller_uri: format!("{}@{}", caller_user, caller_domain),

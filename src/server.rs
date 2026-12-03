@@ -1144,11 +1144,9 @@ mod tests {
         let gw = Arc::new(crate::sip::transport::SipSocket::from(
             tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(),
         ));
-        let reg = Arc::new(tokio::sync::RwLock::new(ProxyRegistration::for_test(
-            gw,
-            "pbx.example.com",
-            handoff.clone(),
-        )));
+        let mut r = ProxyRegistration::for_test(gw, "pbx.example.com", handoff.clone());
+        r.set_originate(true);
+        let reg = Arc::new(tokio::sync::RwLock::new(r));
         (pbx, reg)
     }
 

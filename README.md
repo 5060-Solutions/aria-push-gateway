@@ -275,7 +275,13 @@ gateway has no event channel):
 The PBX hangs up right after the REFER, so the same field is on the ended
 status (`{"status": "ended", "reason": "bye_from_remote", "ended_at": "...",
 "originate_refer": {...}}`) for the usual two minutes. The app places the call
-to `to` once it sees `originate_refer`.
+to `to` once it sees `originate_refer`. Dial only on `originate_refer` from
+`/status`, never on `x_aria_originate` or the push alone.
+
+The gateway honors the marker only for a device registered with
+`"originate": true`; for any other device an INVITE carrying it is an ordinary
+call, and a bare CR or LF anywhere in the INVITE's or REFER's header section
+voids the marker (and the REFER's `Refer-To`).
 
 ## Hold for me
 

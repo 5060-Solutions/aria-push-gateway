@@ -204,6 +204,16 @@ pub struct IncomingCallExtras {
 }
 
 impl IncomingCallExtras {
+    /// Honor the originate marker only when `allowed` (the device registered
+    /// with `originate: true`); otherwise the INVITE is an ordinary call.
+    #[must_use]
+    pub fn allowing_originate(mut self, allowed: bool) -> Self {
+        if !allowed {
+            self.originate = None;
+        }
+        self
+    }
+
     pub fn from_invite(raw: &str) -> Self {
         let present = |name: &str| message::extract_header(raw, name).filter(|v| !v.is_empty());
         Self {
