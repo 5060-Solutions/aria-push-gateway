@@ -298,7 +298,7 @@ pub fn retry_after_secs(msg: &str) -> Option<u64> {
 pub fn register_user_agent(platform: &str) -> String {
     let p = platform.trim().to_ascii_lowercase();
     match p.as_str() {
-        "ios" | "android" => format!("Aria-Gateway/0.1.0 ({p})"),
+        "ios" | "android" | "watchos" | "wearos" => format!("Aria-Gateway/0.1.0 ({p})"),
         _ => "Aria-Gateway/0.1.0".to_owned(),
     }
 }

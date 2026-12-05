@@ -360,23 +360,25 @@ struct RegisterDeviceResponse {
 /// Reject a registration whose fields would not be safe to place into SIP
 /// messages (CR/LF, URI or quoted-string delimiters, unknown transport).
 fn validate_registration(req: &mut RegisterDeviceRequest) -> Result<(), StatusCode> {
-    let valid = matches!(req.platform.as_str(), "ios" | "android")
-        && req.alert_token.as_deref().is_none_or(|t| {
+    let valid =
+        matches!(
+            req.platform.as_str(),
+            "ios" | "android" | "watchos" | "wearos"
+        ) && req.alert_token.as_deref().is_none_or(|t| {
             t.len() <= 512 && !t.chars().any(|c| c.is_control() || c.is_whitespace())
-        })
-        && validate::is_valid_sip_user(&req.sip_username)
-        && validate::is_valid_host(&req.sip_domain)
-        && req
-            .sip_registrar
-            .as_deref()
-            .is_none_or(|r| r.is_empty() || validate::is_valid_host(r))
-        && req
-            .sip_auth_username
-            .as_deref()
-            .is_none_or(|u| u.is_empty() || validate::is_valid_auth_user(u))
-        && validate::is_valid_display_name(&req.sip_display_name)
-        && !req.sip_password.chars().any(char::is_control)
-        && req.sip_port != 0;
+        }) && validate::is_valid_sip_user(&req.sip_username)
+            && validate::is_valid_host(&req.sip_domain)
+            && req
+                .sip_registrar
+                .as_deref()
+                .is_none_or(|r| r.is_empty() || validate::is_valid_host(r))
+            && req
+                .sip_auth_username
+                .as_deref()
+                .is_none_or(|u| u.is_empty() || validate::is_valid_auth_user(u))
+            && validate::is_valid_display_name(&req.sip_display_name)
+            && !req.sip_password.chars().any(char::is_control)
+            && req.sip_port != 0;
     if !valid {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -443,7 +445,11 @@ async fn register_device(
     let mut replaced = Vec::new();
     match state
         .db
-        .deactivate_user_devices_for_sip_user(&record.user_id, &record.sip_username)
+        .deactivate_user_devices_for_sip_user(
+            &record.user_id,
+            &record.sip_username,
+            matches!(record.platform.as_str(), "watchos" | "wearos"),
+        )
         .await
     {
         Ok(ids) => replaced.extend(ids),
@@ -1099,12 +1105,37 @@ mod tests {
             push_token: &str,
             active: bool,
         ) {
+            self.add_device_full(id, user_id, sip_username, push_token, "android", active)
+                .await;
+        }
+
+        async fn add_device_platform(
+            &self,
+            id: &str,
+            user_id: &str,
+            sip_username: &str,
+            push_token: &str,
+            platform: &str,
+        ) {
+            self.add_device_full(id, user_id, sip_username, push_token, platform, true)
+                .await;
+        }
+
+        async fn add_device_full(
+            &self,
+            id: &str,
+            user_id: &str,
+            sip_username: &str,
+            push_token: &str,
+            platform: &str,
+            active: bool,
+        ) {
             let now = chrono::Utc::now();
             self.db
                 .upsert_device(&DeviceRecord {
                     id: id.into(),
                     user_id: user_id.into(),
-                    platform: "android".into(),
+                    platform: platform.into(),
                     push_token: push_token.into(),
                     bundle_id: None,
                     alert_token: None,
@@ -1842,6 +1873,98 @@ Content-Length: 0\r\n\r\n";
             "alice's device must survive"
         );
         assert!(app.device_active(&new_dev).await);
+    }
+
+    #[tokio::test]
+    async fn a_watch_registers_next_to_the_phone_and_neither_replaces_the_other() {
+        let app = test_app(Some(ISSUER_KEY)).await;
+        let pbx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let phone = register_as(&app, "bob", "1001", "phone-token", &pbx).await;
+
+        let jwt = auth::create_token("bob", JWT_SECRET, 3600).unwrap();
+        for (platform, bundle) in [
+            ("watchos", "com.solutions5060.aria.ios.watchkitapp"),
+            ("wearos", "com.solutions5060.aria"),
+        ] {
+            let body = serde_json::json!({
+                "platform": platform,
+                "push_token": format!("{platform}-token"),
+                "bundle_id": bundle,
+                "originate": true,
+                "sip_username": "1001",
+                "sip_password": "pw",
+                "sip_domain": "pbx.example.com",
+                "sip_registrar": "127.0.0.1",
+                "sip_display_name": "Apple Watch (Aria)",
+                "sip_port": pbx.local_addr().unwrap().port(),
+            });
+            let (status, resp) = app
+                .send(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/v1/devices")
+                        .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{platform}: {resp}");
+            // The REGISTERs of devices this one replaced (none, here) come first.
+            let want = format!("User-Agent: Aria-Gateway/0.1.0 ({platform})");
+            let mut seen = Vec::new();
+            loop {
+                let register = recv_text(&pbx).await;
+                if register.contains(&want) {
+                    break;
+                }
+                seen.push(register);
+                assert!(seen.len() < 4, "no REGISTER with {want}: {seen:?}");
+            }
+            let json: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            let watch = json["device_id"].as_str().unwrap().to_string();
+            assert!(
+                app.device_active(&phone).await,
+                "{platform} retired the phone"
+            );
+            assert!(app.device_active(&watch).await);
+            // The phone registering again leaves the watch alone.
+            let again = post_device(&app, "bob", "1001", "phone-token", &pbx).await;
+            assert_eq!(again, phone);
+            assert!(
+                app.device_active(&watch).await,
+                "the phone retired the {platform}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_watch_replaces_the_first_but_not_the_phone() {
+        let app = test_app(Some(ISSUER_KEY)).await;
+        let pbx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let phone = register_as(&app, "bob", "1001", "phone-token", &pbx).await;
+        app.add_device_platform("old-watch", "bob", "1001", "old-watch-token", "watchos")
+            .await;
+        let jwt = auth::create_token("bob", JWT_SECRET, 3600).unwrap();
+        let body = serde_json::json!({
+            "platform": "watchos", "push_token": "new-watch-token",
+            "sip_username": "1001", "sip_password": "pw", "sip_domain": "pbx.example.com",
+            "sip_registrar": "127.0.0.1", "sip_port": pbx.local_addr().unwrap().port(),
+        });
+        let (status, _) = app
+            .send(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v1/devices")
+                    .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!app.device_active("old-watch").await);
+        assert!(app.device_active(&phone).await);
     }
 
     #[tokio::test]
@@ -2696,6 +2819,7 @@ Content-Length: 0\r\n\r\n";
             ("sip_display_name", "Bob\r\nX-Evil: 1"),
             ("sip_password", "pw\r\n"),
             ("platform", "windows"),
+            ("platform", "watch"),
         ] {
             let mut body = base.clone();
             body[field] = serde_json::json!(value);

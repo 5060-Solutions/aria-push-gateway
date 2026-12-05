@@ -13,7 +13,7 @@ pub struct Database {
 pub struct DeviceRecord {
     pub id: String,
     pub user_id: String,
-    pub platform: String, // "ios" or "android"
+    pub platform: String, // "ios", "android", "watchos" or "wearos"
     pub push_token: String,
     pub bundle_id: Option<String>,
     /// The token for ordinary (alert) notifications. On iOS this is the
@@ -102,7 +102,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS devices (
                 id TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL,
-                platform TEXT NOT NULL CHECK(platform IN ('ios', 'android')),
+                platform TEXT NOT NULL CHECK(platform IN ('ios', 'android', 'watchos', 'wearos')),
                 push_token TEXT NOT NULL,
                 bundle_id TEXT,
 
@@ -120,14 +120,6 @@ impl Database {
                 updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 last_register_at TIMESTAMP
             )
-            "#,
-        )
-        .execute(pool)
-        .await?;
-
-        sqlx::query(
-            r#"
-            CREATE INDEX IF NOT EXISTS idx_devices_user_id ON devices(user_id);
             "#,
         )
         .execute(pool)
@@ -156,6 +148,59 @@ impl Database {
                 .execute(pool)
                 .await?;
         }
+
+        // Added with the watch apps: a database created before them has a
+        // CHECK that refuses `watchos` and `wearos`, and SQLite cannot alter a
+        // CHECK in place, so the table is rebuilt once, keeping every row.
+        let table_sql: String = sqlx::query_scalar(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'devices'",
+        )
+        .fetch_one(pool)
+        .await?;
+        if !table_sql.contains("'watchos'") {
+            let mut tx = pool.begin().await?;
+            for sql in [
+                "ALTER TABLE devices RENAME TO devices_before_watch",
+                "CREATE TABLE devices (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    platform TEXT NOT NULL CHECK(platform IN ('ios', 'android', 'watchos', 'wearos')),
+                    push_token TEXT NOT NULL,
+                    bundle_id TEXT,
+                    sip_username TEXT NOT NULL,
+                    sip_password TEXT NOT NULL,
+                    sip_domain TEXT NOT NULL,
+                    sip_registrar TEXT,
+                    sip_transport TEXT NOT NULL DEFAULT 'udp',
+                    sip_port INTEGER NOT NULL DEFAULT 5060,
+                    sip_auth_username TEXT,
+                    sip_display_name TEXT NOT NULL DEFAULT '',
+                    active BOOLEAN NOT NULL DEFAULT TRUE,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    last_register_at TIMESTAMP,
+                    alert_token TEXT,
+                    originate BOOLEAN NOT NULL DEFAULT FALSE
+                )",
+                "INSERT INTO devices (id, user_id, platform, push_token, bundle_id, sip_username,
+                    sip_password, sip_domain, sip_registrar, sip_transport, sip_port,
+                    sip_auth_username, sip_display_name, active, created_at, updated_at,
+                    last_register_at, alert_token, originate)
+                 SELECT id, user_id, platform, push_token, bundle_id, sip_username,
+                    sip_password, sip_domain, sip_registrar, sip_transport, sip_port,
+                    sip_auth_username, sip_display_name, active, created_at, updated_at,
+                    last_register_at, alert_token, originate
+                 FROM devices_before_watch",
+                "DROP TABLE devices_before_watch",
+            ] {
+                sqlx::query(sql).execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
+        }
+
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_devices_user_id ON devices(user_id)")
+            .execute(pool)
+            .await?;
 
         Ok(())
     }
@@ -346,18 +391,23 @@ impl Database {
 
     /// Deactivate `user_id`'s active devices for a SIP username. Called before
     /// registering a new device to prevent stale registrations. Other users'
-    /// devices are never touched.
+    /// devices are never touched. A watch is its own device next to the
+    /// extension's phone: `watch` limits the replacement to devices of the same
+    /// kind, so registering a watch never retires the phone, nor the reverse.
     pub async fn deactivate_user_devices_for_sip_user(
         &self,
         user_id: &str,
         sip_username: &str,
+        watch: bool,
     ) -> anyhow::Result<Vec<String>> {
         let ids: Vec<String> = sqlx::query_scalar(
             "UPDATE devices SET active = FALSE, updated_at = CURRENT_TIMESTAMP \
-             WHERE user_id = ? AND sip_username = ? AND active = TRUE RETURNING id",
+             WHERE user_id = ? AND sip_username = ? AND active = TRUE \
+               AND (platform IN ('watchos', 'wearos')) = ? RETURNING id",
         )
         .bind(user_id)
         .bind(sip_username)
+        .bind(watch)
         .fetch_all(&self.pool)
         .await?;
         if !ids.is_empty() {
@@ -487,6 +537,36 @@ mod tests {
         other.close().await;
 
         assert!(stale.list_active_devices().await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_old_table_is_rebuilt_to_accept_watch_platforms_and_keeps_its_rows() {
+        let dir = std::env::temp_dir().join(format!("aria-pgw-watch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway.db");
+        let _ = std::fs::remove_file(&path);
+        old_database(&path).await;
+        let url = format!("sqlite://{}", path.display());
+
+        let db = Database::connect(&url).await.unwrap();
+        let kept = db.list_active_devices().await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, "d1");
+        assert_eq!(kept[0].platform, "ios");
+        let mut watch = kept[0].clone();
+        watch.id = "w1".into();
+        watch.platform = "watchos".into();
+        db.upsert_device(&watch).await.unwrap();
+        assert_eq!(db.list_active_devices().await.unwrap().len(), 2);
+        let mut bad = kept[0].clone();
+        bad.id = "x".into();
+        bad.platform = "tablet".into();
+        assert!(db.upsert_device(&bad).await.is_err());
+        drop(db);
+        // A second start finds the table already rebuilt.
+        let db = Database::connect(&url).await.unwrap();
+        assert_eq!(db.list_active_devices().await.unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

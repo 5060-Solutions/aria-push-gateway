@@ -394,7 +394,7 @@ Fields that end up in SIP messages are validated, and anything else gets
 - `sip_auth_username`: a user, optionally `user@host`;
 - `sip_transport`: `udp`, `tcp`, `tls` or `auto` (see [Transport to the PBX](#transport-to-the-pbx));
 - `sip_display_name` and `sip_password`: no control characters;
-- `platform`: `ios` or `android`.
+- `platform`: `ios`, `android`, `watchos` or `wearos`. A watch is a device of its own next to the same extension's phone: `watchos` pushes go through APNs and `wearos` through FCM (the same project and package as the phone app), each to the device's own `push_token`, and a watch's `bundle_id` (`com.solutions5060.aria.ios.watchkitapp`) names the APNs topic (`<bundle_id>.voip` for call pushes). Registering a watch replaces only the caller's earlier watch devices for the same SIP username, never the phone, and registering a phone never replaces a watch.
 
 The display name is always sent as an escaped quoted string.
 
