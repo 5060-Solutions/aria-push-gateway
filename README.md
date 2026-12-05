@@ -452,14 +452,17 @@ Android the FCM `push_token` serves both.
 Like `/v1/auth/token`, it takes `api_key` (the `TOKEN_ISSUER_KEY`) in the
 body and needs no bearer token.
 
-**Body:** `{"api_key", "user_id", "kind": "message", "title", "body"?, "thread_id"?, "category"?, "data"?: {string: string}}`
+**Body:** `{"api_key", "user_id", "kind": "message", "title", "body"?, "thread_id"?, "category"?, "data"?: {string: string}, "skip_device_ids"?: [string]}`
 
 The alert is an ordinary notification (APNs `alert`, FCM notification message),
 never a VoIP push. `data` is delivered beside it (at most 20 entries; `aps` is
 reserved). `body` is optional so a backend can leave message text out of
 Apple's and Google's systems. `category` is optional, 1 to 64 characters of
 `[A-Z_]`; the gateway puts it in `aps.category` on iOS and leaves FCM
-unchanged.
+unchanged. `skip_device_ids` (at most 32) names devices of that user that get no
+alert, by the id registration returned (the `+sip.instance` their REGISTER
+carries); the PBX uses it to withhold a watch while the person's phone is
+nearby. They count as `skipped`; an id that is not the user's device is ignored.
 
 **Response:** `{"sent", "failed", "skipped"}`: devices the provider accepted,
 devices it refused or could not be reached for, and devices that cannot take an

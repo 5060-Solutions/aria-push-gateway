@@ -178,6 +178,12 @@ struct NotifyRequest {
     /// Delivered with the alert, for the app to open the right screen.
     #[serde(default)]
     data: std::collections::BTreeMap<String, String>,
+    /// Gateway device ids (the `device_id` registration returned, which is the
+    /// `+sip.instance` the device's REGISTER carries) that get no alert: the
+    /// backend withholds a watch while the same person's phone is nearby.
+    /// They count as `skipped`. Ids that match no device are ignored.
+    #[serde(default)]
+    skip_device_ids: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -191,6 +197,7 @@ struct NotifyResponse {
 }
 
 const MAX_NOTIFY_DATA: usize = 20;
+const MAX_NOTIFY_SKIPS: usize = 32;
 
 /// Check the shape of a notification the backend asked for.
 fn validate_notify(req: &NotifyRequest) -> Result<(), StatusCode> {
@@ -206,6 +213,7 @@ fn validate_notify(req: &NotifyRequest) -> Result<(), StatusCode> {
         && req.category.as_deref().is_none_or(|c| {
             (1..=64).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
         })
+        && req.skip_device_ids.len() <= MAX_NOTIFY_SKIPS
         && req.data.len() <= MAX_NOTIFY_DATA
         && req
             .data
@@ -249,6 +257,10 @@ async fn notify_user(
         skipped: 0,
     };
     for device in &devices {
+        if req.skip_device_ids.contains(&device.id) {
+            out.skipped += 1;
+            continue;
+        }
         match state.push_manager.send_alert(device, &alert).await {
             Ok(()) => out.sent += 1,
             Err(crate::push::PushError::NoAlertToken) => out.skipped += 1,
@@ -1303,6 +1315,26 @@ Content-Length: 0\r\n\r\n";
             .await;
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v, serde_json::json!({"sent": 0, "failed": 0, "skipped": 0}));
+    }
+
+    #[tokio::test]
+    async fn notify_skips_the_devices_the_backend_names() {
+        let app = test_app(Some(ISSUER_KEY)).await;
+        app.add_device("a1", "u", true).await;
+        app.add_device("a2", "u", true).await;
+        app.add_device("b1", "other", true).await;
+        let mut body = notify_body(ISSUER_KEY, "u");
+        // Another user's device and an unknown id are ignored.
+        body["skip_device_ids"] = serde_json::json!(["a1", "b1", "nope"]);
+        let (s, resp) = app.post_json("/v1/notify", body).await;
+        assert_eq!(s, StatusCode::OK, "{resp}");
+        let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        // a1 skipped; a2 is the one Android device with no FCM here (failed).
+        assert_eq!(v, serde_json::json!({"sent": 0, "failed": 1, "skipped": 1}));
+        let mut body = notify_body(ISSUER_KEY, "u");
+        body["skip_device_ids"] = serde_json::json!(vec!["x"; 33]);
+        let (s, _) = app.post_json("/v1/notify", body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
