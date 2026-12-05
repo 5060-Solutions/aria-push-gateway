@@ -67,7 +67,6 @@ async fn main() -> anyhow::Result<()> {
 
     // Initialize database
     let db = db::Database::connect(&config.database.url).await?;
-    db.migrate().await?;
     tracing::info!("Database ready");
 
     // Initialize SIP proxy manager
@@ -103,7 +102,10 @@ async fn main() -> anyhow::Result<()> {
     let handoff = Arc::new(handoff::HandoffManager::new());
 
     // Restore active device registrations from database
-    let devices = db.list_active_devices().await?;
+    let devices = db
+        .list_active_devices()
+        .await
+        .map_err(|e| anyhow::anyhow!("refusing to start: cannot restore devices: {e}"))?;
     tracing::info!("Restoring {} device registrations", devices.len());
     for device in devices {
         // Register push token so incoming calls can send notifications
