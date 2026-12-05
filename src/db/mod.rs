@@ -59,7 +59,23 @@ impl DeviceRecord {
 }
 
 impl Database {
+    /// Open the database, bringing its schema up to date first.
+    ///
+    /// The schema steps run on one connection of their own, closed before the
+    /// serving pool opens. sqlx prepares a statement against the schema its
+    /// connection loaded earlier, and SQLite only notices another
+    /// connection's `ALTER TABLE` when the statement runs: `SELECT *` then
+    /// yields more columns than sqlx recorded and its worker panics. A serving
+    /// connection opened after the last schema change cannot hold a stale
+    /// schema, whatever columns a later release adds.
     pub async fn connect(url: &str) -> anyhow::Result<Self> {
+        let schema_pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(url)
+            .await?;
+        Self::migrate(&schema_pool).await?;
+        schema_pool.close().await;
+
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
             .connect(url)
@@ -76,12 +92,11 @@ impl Database {
             .max_lifetime(None)
             .connect("sqlite::memory:")
             .await?;
-        let db = Self { pool };
-        db.migrate().await?;
-        Ok(db)
+        Self::migrate(&pool).await?;
+        Ok(Self { pool })
     }
 
-    pub async fn migrate(&self) -> anyhow::Result<()> {
+    async fn migrate(pool: &SqlitePool) -> anyhow::Result<()> {
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS devices (
@@ -107,7 +122,7 @@ impl Database {
             )
             "#,
         )
-        .execute(&self.pool)
+        .execute(pool)
         .await?;
 
         sqlx::query(
@@ -115,18 +130,18 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_devices_user_id ON devices(user_id);
             "#,
         )
-        .execute(&self.pool)
+        .execute(pool)
         .await?;
 
         // Added after the first release: an existing database has no column.
         let has_alert_token: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('devices') WHERE name = 'alert_token'",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(pool)
         .await?;
         if has_alert_token == 0 {
             sqlx::query("ALTER TABLE devices ADD COLUMN alert_token TEXT")
-                .execute(&self.pool)
+                .execute(pool)
                 .await?;
         }
 
@@ -134,11 +149,11 @@ impl Database {
         let has_originate: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('devices') WHERE name = 'originate'",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(pool)
         .await?;
         if has_originate == 0 {
             sqlx::query("ALTER TABLE devices ADD COLUMN originate BOOLEAN NOT NULL DEFAULT FALSE")
-                .execute(&self.pool)
+                .execute(pool)
                 .await?;
         }
 
@@ -224,12 +239,26 @@ impl Database {
         .await?)
     }
 
+    /// Every active device. Errors, rather than returning fewer, when the rows
+    /// read are not the rows counted: sqlx ends a result early, with no error,
+    /// when its worker thread panics mid-read (a stale statement, a corrupt
+    /// value), and the caller would take the short list for the whole table.
     pub async fn list_active_devices(&self) -> anyhow::Result<Vec<DeviceRecord>> {
-        Ok(
+        let devices =
             sqlx::query_as::<_, DeviceRecord>("SELECT * FROM devices WHERE active = TRUE")
                 .fetch_all(&self.pool)
-                .await?,
-        )
+                .await?;
+        let expected: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices WHERE active = TRUE")
+            .fetch_one(&self.pool)
+            .await?;
+        if i64::try_from(devices.len()).ok() != Some(expected) {
+            anyhow::bail!(
+                "read {} of {} active devices: the read ended early",
+                devices.len(),
+                expected
+            );
+        }
+        Ok(devices)
     }
 
     /// The user's active devices.
@@ -360,5 +389,104 @@ impl Database {
         .fetch_one(&self.pool)
         .await?;
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::{ConnectOptions, Connection};
+
+    /// A database file as the build before `originate` left it: the original
+    /// table plus `alert_token`, one active device in it.
+    async fn old_database(path: &std::path::Path) {
+        let mut conn = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE devices (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                platform TEXT NOT NULL CHECK(platform IN ('ios', 'android')),
+                push_token TEXT NOT NULL,
+                bundle_id TEXT,
+                sip_username TEXT NOT NULL,
+                sip_password TEXT NOT NULL,
+                sip_domain TEXT NOT NULL,
+                sip_registrar TEXT,
+                sip_transport TEXT NOT NULL DEFAULT 'udp',
+                sip_port INTEGER NOT NULL DEFAULT 5060,
+                sip_auth_username TEXT,
+                sip_display_name TEXT NOT NULL DEFAULT '',
+                active BOOLEAN NOT NULL DEFAULT TRUE,
+                created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                last_register_at TIMESTAMP
+            )",
+            "ALTER TABLE devices ADD COLUMN alert_token TEXT",
+            "INSERT INTO devices (id, user_id, platform, push_token, sip_username, \
+             sip_password, sip_domain) VALUES ('d1', 'u1', 'ios', 'tok', 'u', 'p', 'example.com')",
+        ] {
+            sqlx::query(sql).execute(&mut conn).await.unwrap();
+        }
+        conn.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_start_after_a_column_was_added_reads_every_device() {
+        let dir = std::env::temp_dir().join(format!("aria-pgw-addcol-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway.db");
+        let _ = std::fs::remove_file(&path);
+        old_database(&path).await;
+
+        // Exactly what main does: connect (which migrates), read the active devices.
+        let db = Database::connect(&format!("sqlite:{}?mode=rwc", path.display()))
+            .await
+            .unwrap();
+        let devices = db.list_active_devices().await.unwrap();
+
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].id, "d1");
+        assert!(!devices[0].originate);
+        assert_eq!(devices[0].alert_token, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A read cut short by sqlx is an error, never an empty list: the shape of
+    /// the production failure, a connection that loaded the schema before
+    /// another connection altered it.
+    #[tokio::test]
+    async fn a_read_that_ends_early_is_an_error_not_an_empty_list() {
+        let dir = std::env::temp_dir().join(format!("aria-pgw-early-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway.db");
+        let _ = std::fs::remove_file(&path);
+        old_database(&path).await;
+        let url = format!("sqlite:{}?mode=rwc", path.display());
+
+        // A serving connection that already knows the old schema.
+        let stale = Database {
+            pool: SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .unwrap(),
+        };
+        let _: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
+            .fetch_one(&stale.pool)
+            .await
+            .unwrap();
+        // Another connection adds the column.
+        let other = SqlitePoolOptions::new().connect(&url).await.unwrap();
+        Database::migrate(&other).await.unwrap();
+        other.close().await;
+
+        assert!(stale.list_active_devices().await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
