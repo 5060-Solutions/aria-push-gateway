@@ -996,6 +996,33 @@ pub(crate) mod mock {
 
 #[cfg(test)]
 mod tests {
+    /// Opt-in, needs the internet: `cargo test -- --ignored provider_hosts_complete_tls_over_the_real_internet --nocapture`.
+    /// The real `provider_client`, no credentials; any HTTP status counts,
+    /// a certificate or handshake error fails.
+    #[tokio::test]
+    #[ignore = "network: contacts Apple and Google"]
+    async fn provider_hosts_complete_tls_over_the_real_internet() {
+        crate::sip::transport::install_default_crypto_provider();
+        let targets = [
+            (APNS_HOST, true),
+            (APNS_SANDBOX_HOST, true),
+            ("https://fcm.googleapis.com/", false),
+            (GOOGLE_TOKEN_URL, false),
+        ];
+        for (url, h2_only) in targets {
+            let client = provider_client(h2_only).unwrap();
+            let resp = client
+                .get(url)
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("{url}: {e:?}"));
+            println!("{url}: {} {:?}", resp.status(), resp.version());
+            if h2_only {
+                assert_eq!(resp.version(), reqwest::Version::HTTP_2, "{url}");
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
