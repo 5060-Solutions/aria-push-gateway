@@ -46,6 +46,9 @@ pub enum PushError {
     /// An iOS device with no alert token: its push token is a PushKit one,
     /// which cannot show an alert.
     NoAlertToken,
+    /// The device registered with no push token (a watch before on-watch
+    /// calling): there is nothing to push to, and that is not a failure.
+    NoPushToken,
     /// The device has a platform the gateway can't push to.
     UnknownPlatform(String),
     /// The provider credential (APNs JWT, FCM access token) couldn't be had.
@@ -69,6 +72,7 @@ impl std::fmt::Display for PushError {
             Self::NoDevice => write!(f, "device not registered for push"),
             Self::NotConfigured(p) => write!(f, "{p} not configured"),
             Self::NoAlertToken => write!(f, "device has no alert token"),
+            Self::NoPushToken => write!(f, "device has no push token"),
             Self::UnknownPlatform(p) => write!(f, "unknown platform: {p}"),
             Self::Credentials(e) => write!(f, "push credentials unavailable: {e}"),
             Self::Rejected {
@@ -90,6 +94,7 @@ impl PushError {
             Self::NoDevice => "No push device registered",
             Self::NotConfigured(_) => "Push provider not configured",
             Self::NoAlertToken => "No alert token",
+            Self::NoPushToken => "No push token",
             Self::UnknownPlatform(_) => "Unsupported device platform",
             Self::Credentials(_) => "Push credentials unavailable",
             Self::Rejected { .. } => "Push rejected by provider",
@@ -415,6 +420,9 @@ impl PushManager {
             let devices = self.devices.read().await;
             devices.get(device_id).cloned().ok_or(PushError::NoDevice)?
         };
+        if device.push_token.is_empty() {
+            return Err(PushError::NoPushToken);
+        }
 
         match device.platform.as_str() {
             "ios" | "watchos" => {
@@ -431,6 +439,9 @@ impl PushManager {
 
     /// Send an alert notification to `device`.
     pub async fn send_alert(&self, device: &DeviceRecord, alert: &Alert) -> Result<(), PushError> {
+        if device.push_token.is_empty() && device.alert_token.is_none() {
+            return Err(PushError::NoPushToken);
+        }
         match device.platform.as_str() {
             "ios" | "watchos" => self.send_apns_alert(device, alert).await,
             "android" | "wearos" => self.send_fcm_alert(device, alert).await,
@@ -1115,6 +1126,36 @@ mod tests {
             m["message"]["android"]["notification"]["tag"],
             "did:+15551230000"
         );
+    }
+
+    #[tokio::test]
+    async fn a_device_with_no_push_token_is_never_pushed_to() {
+        let manager = PushManager::new_noop();
+        for platform in ["watchos", "wearos"] {
+            let mut watch = test_device("w", platform);
+            watch.push_token = String::new();
+            let alert = Alert {
+                title: "t".into(),
+                body: Some("b".into()),
+                thread_id: None,
+                category: None,
+                data: Default::default(),
+            };
+            // No provider is configured, so anything but NoPushToken would be
+            // NotConfigured: the check comes first.
+            assert!(matches!(
+                manager.send_alert(&watch, &alert).await,
+                Err(PushError::NoPushToken)
+            ));
+            manager.register_device(watch).await;
+            let extras = IncomingCallExtras::default();
+            assert!(matches!(
+                manager
+                    .send_incoming_call("w", "call", "sip:a@b", None, &extras)
+                    .await,
+                Err(PushError::NoPushToken)
+            ));
+        }
     }
 
     #[test]

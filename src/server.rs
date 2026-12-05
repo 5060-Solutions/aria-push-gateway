@@ -263,7 +263,9 @@ async fn notify_user(
         }
         match state.push_manager.send_alert(device, &alert).await {
             Ok(()) => out.sent += 1,
-            Err(crate::push::PushError::NoAlertToken) => out.skipped += 1,
+            Err(crate::push::PushError::NoAlertToken | crate::push::PushError::NoPushToken) => {
+                out.skipped += 1;
+            }
             Err(e) => {
                 tracing::warn!(device_id = %device.id, error = %e, "alert push failed");
                 out.failed += 1;
@@ -333,6 +335,9 @@ async fn require_call_owner(
 #[derive(Deserialize)]
 struct RegisterDeviceRequest {
     platform: String,
+    /// A watch may register without one (no pushes until on-watch calling);
+    /// a phone may not. Absent and empty both mean none.
+    #[serde(default)]
     push_token: String,
     bundle_id: Option<String>,
     /// Token for ordinary notifications (text messages); see
@@ -372,25 +377,28 @@ struct RegisterDeviceResponse {
 /// Reject a registration whose fields would not be safe to place into SIP
 /// messages (CR/LF, URI or quoted-string delimiters, unknown transport).
 fn validate_registration(req: &mut RegisterDeviceRequest) -> Result<(), StatusCode> {
-    let valid =
-        matches!(
+    let tokenless_ok = matches!(req.platform.as_str(), "watchos" | "wearos");
+    let valid = (tokenless_ok || !req.push_token.is_empty())
+        && matches!(
             req.platform.as_str(),
             "ios" | "android" | "watchos" | "wearos"
-        ) && req.alert_token.as_deref().is_none_or(|t| {
+        )
+        && req.alert_token.as_deref().is_none_or(|t| {
             t.len() <= 512 && !t.chars().any(|c| c.is_control() || c.is_whitespace())
-        }) && validate::is_valid_sip_user(&req.sip_username)
-            && validate::is_valid_host(&req.sip_domain)
-            && req
-                .sip_registrar
-                .as_deref()
-                .is_none_or(|r| r.is_empty() || validate::is_valid_host(r))
-            && req
-                .sip_auth_username
-                .as_deref()
-                .is_none_or(|u| u.is_empty() || validate::is_valid_auth_user(u))
-            && validate::is_valid_display_name(&req.sip_display_name)
-            && !req.sip_password.chars().any(char::is_control)
-            && req.sip_port != 0;
+        })
+        && validate::is_valid_sip_user(&req.sip_username)
+        && validate::is_valid_host(&req.sip_domain)
+        && req
+            .sip_registrar
+            .as_deref()
+            .is_none_or(|r| r.is_empty() || validate::is_valid_host(r))
+        && req
+            .sip_auth_username
+            .as_deref()
+            .is_none_or(|u| u.is_empty() || validate::is_valid_auth_user(u))
+        && validate::is_valid_display_name(&req.sip_display_name)
+        && !req.sip_password.chars().any(char::is_control)
+        && req.sip_port != 0;
     if !valid {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -1968,6 +1976,95 @@ Content-Length: 0\r\n\r\n";
                 "the phone retired the {platform}"
             );
         }
+    }
+
+    /// POST /v1/devices with `extra` merged into a watch-shaped body.
+    async fn post_raw_device(
+        app: &TestApp,
+        platform: &str,
+        extra: serde_json::Value,
+        pbx: &tokio::net::UdpSocket,
+    ) -> (StatusCode, String) {
+        let jwt = auth::create_token("bob", JWT_SECRET, 3600).unwrap();
+        let mut body = serde_json::json!({
+            "platform": platform,
+            "sip_username": "1001",
+            "sip_password": "pw",
+            "sip_domain": "pbx.example.com",
+            "sip_registrar": "127.0.0.1",
+            "sip_port": pbx.local_addr().unwrap().port(),
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        app.send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/devices")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_watch_may_register_without_a_push_token_and_a_phone_may_not() {
+        let app = test_app(Some(ISSUER_KEY)).await;
+        let pbx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let phone = register_as(&app, "bob", "1001", "phone-token", &pbx).await;
+
+        // A phone with no token, absent or empty, is refused.
+        for platform in ["ios", "android"] {
+            for extra in [serde_json::json!({}), serde_json::json!({"push_token": ""})] {
+                let (s, _) = post_raw_device(&app, platform, extra.clone(), &pbx).await;
+                assert_eq!(s, StatusCode::BAD_REQUEST, "{platform} {extra}");
+            }
+        }
+        assert!(app.device_active(&phone).await);
+
+        // A watch registers with an empty token, and with none.
+        let mut ids = Vec::new();
+        for (platform, extra) in [
+            ("watchos", serde_json::json!({"push_token": ""})),
+            ("watchos", serde_json::json!({})),
+            ("wearos", serde_json::json!({})),
+        ] {
+            let (s, resp) = post_raw_device(&app, platform, extra, &pbx).await;
+            assert_eq!(s, StatusCode::OK, "{platform}: {resp}");
+            let json: serde_json::Value = serde_json::from_str(&resp).unwrap();
+            let id = json["device_id"].as_str().unwrap().to_string();
+            let stored = app.db.get_device(&id).await.unwrap().unwrap();
+            assert_eq!(stored.push_token, "");
+            assert!(
+                app.device_active(&phone).await,
+                "a tokenless {platform} retired the phone"
+            );
+            ids.push(id);
+        }
+        // Without a token a registration is never matched to an earlier one: each
+        // is a device of its own (a new id), and the next watch replaces the last.
+        assert_eq!(
+            ids.iter().collect::<std::collections::HashSet<_>>().len(),
+            ids.len()
+        );
+        assert!(!app.device_active(&ids[0]).await);
+        assert!(!app.device_active(&ids[1]).await);
+        assert!(app.device_active(&ids[2]).await);
+    }
+
+    #[tokio::test]
+    async fn a_device_with_no_push_token_is_skipped_not_failed() {
+        let app = test_app(Some(ISSUER_KEY)).await;
+        app.add_device_full("w1", "u", "1001", "", "watchos", true)
+            .await;
+        let (s, resp) = app
+            .post_json("/v1/notify", notify_body(ISSUER_KEY, "u"))
+            .await;
+        assert_eq!(s, StatusCode::OK, "{resp}");
+        let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(v, serde_json::json!({"sent": 0, "failed": 0, "skipped": 1}));
     }
 
     #[tokio::test]
