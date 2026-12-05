@@ -1,6 +1,6 @@
 FROM rust:1.100-alpine AS builder
 
-RUN apk add --no-cache musl-dev openssl-dev openssl-libs-static pkgconfig
+RUN apk add --no-cache musl-dev build-base cmake perl linux-headers pkgconfig
 
 WORKDIR /build
 COPY . .

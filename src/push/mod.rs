@@ -101,7 +101,9 @@ impl PushError {
 /// An HTTP client for a push provider: bounded connect and request times,
 /// and a connection that is kept open between pushes.
 fn provider_client(http2_prior_knowledge: bool) -> reqwest::Result<reqwest::Client> {
+    crate::sip::transport::install_default_crypto_provider();
     let builder = reqwest::Client::builder()
+        .use_rustls_tls()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(PUSH_TIMEOUT)
         .pool_idle_timeout(None)

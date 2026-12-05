@@ -33,11 +33,14 @@ bytes = "1"
 
 # TLS for SIP transports
 tokio-rustls = "0.26"
-rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "logging", "std"] }
 rustls-pki-types = "1"
 
 # Push notifications
-reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
+# rustls with no hard-wired provider: reqwest then uses the process default
+# provider (aws-lc-rs, installed at startup), which offers X25519MLKEM768.
+# Without default-tls it can no longer fall back to native TLS (OpenSSL).
+reqwest = { version = "0.12", default-features = false, features = ["json", "http2", "charset", "system-proxy", "rustls-tls-webpki-roots-no-provider"] }
 
 # Database
 sqlx = { version = "0.9", features = ["runtime-tokio", "sqlite", "migrate", "chrono"] }
@@ -72,4 +75,6 @@ anyhow = "1"
 webpki-roots = "1"
 
 [dev-dependencies]
+# The ring provider, only so a test can show a ring client is refused.
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 rcgen = "0.14.10"
