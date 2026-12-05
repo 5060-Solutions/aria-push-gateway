@@ -58,7 +58,10 @@ pub fn build_router(
         // Notifications a trusted backend asks for
         .route("/v1/notify", post(notify_user))
         // Device management
-        .route("/v1/devices", post(register_device))
+        .route(
+            "/v1/devices",
+            post(register_device).delete(unregister_devices),
+        )
         .route("/v1/devices/{id}", get(get_device_status))
         .route("/v1/devices/{id}", delete(unregister_device))
         .route("/v1/devices/{id}/heartbeat", post(device_heartbeat))
@@ -593,6 +596,58 @@ async fn unregister_device(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct UnregisterDevicesRequest {
+    platform: String,
+    /// Required for a phone. A watch with no token is found by platform alone.
+    #[serde(default)]
+    push_token: Option<String>,
+}
+
+#[derive(Serialize)]
+struct UnregisterDevicesResponse {
+    /// The gateway ids of the devices removed (each is its `+sip.instance`,
+    /// `urn:uuid:<id>`), none when there was nothing to remove.
+    removed: Vec<String>,
+}
+
+/// Remove the caller's devices by what the PBX knows of them: `platform` and,
+/// for a phone, its `push_token`. The PBX calls this with a token it minted for
+/// the extension (its issuer key) when the app unregisters a device, so one call
+/// to the PBX removes the device here as well: its SIP registration ends and no
+/// more pushes are sent. Only the caller's own devices match; nothing matching
+/// is not an error.
+async fn unregister_devices(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    body: Result<Json<UnregisterDevicesRequest>, JsonRejection>,
+) -> Result<Json<UnregisterDevicesResponse>, StatusCode> {
+    let Json(req) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let watch = matches!(req.platform.as_str(), "watchos" | "wearos");
+    if !watch && !matches!(req.platform.as_str(), "ios" | "android") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let token = req.push_token.as_deref().filter(|t| !t.is_empty());
+    if !watch && token.is_none() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let ids = state
+        .db
+        .active_devices_matching(&auth.user_id, &req.platform, token)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    for id in &ids {
+        let _ = state.sip_proxy.unregister_device(id).await;
+        state.push_manager.unregister_device(id).await;
+        state
+            .db
+            .deactivate_device(id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    Ok(Json(UnregisterDevicesResponse { removed: ids }))
 }
 
 /// Device heartbeat — re-registers the SIP proxy connection after network change.
@@ -2052,6 +2107,101 @@ Content-Length: 0\r\n\r\n";
         assert!(!app.device_active(&ids[0]).await);
         assert!(!app.device_active(&ids[1]).await);
         assert!(app.device_active(&ids[2]).await);
+    }
+
+    async fn delete_devices(
+        app: &TestApp,
+        user: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, String) {
+        let jwt = auth::create_token(user, JWT_SECRET, 3600).unwrap();
+        app.send(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/v1/devices")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_pbx_removes_a_watch_or_a_phone_by_platform_and_token() {
+        let app = test_app(Some(ISSUER_KEY)).await;
+        let pbx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let phone = register_as(&app, "bob", "1001", "phone-token", &pbx).await;
+        let (s, resp) = post_raw_device(&app, "watchos", serde_json::json!({}), &pbx).await;
+        assert_eq!(s, StatusCode::OK, "{resp}");
+        let watch = serde_json::from_str::<serde_json::Value>(&resp).unwrap()["device_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        // Another user's phone with the same token, and her watch.
+        app.add_device_full(
+            "alice-phone",
+            "alice",
+            "2001",
+            "phone-token",
+            "android",
+            true,
+        )
+        .await;
+        app.add_device_full("alice-watch", "alice", "2001", "", "watchos", true)
+            .await;
+
+        // A phone needs its token; a watch needs none.
+        for body in [
+            serde_json::json!({"platform": "ios"}),
+            serde_json::json!({"platform": "ios", "push_token": ""}),
+            serde_json::json!({"platform": "laptop"}),
+        ] {
+            let (s, _) = delete_devices(&app, "bob", body.clone()).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+        }
+        let (s, _) = delete_devices(
+            &app,
+            "bob",
+            serde_json::json!({"platform": "ios", "push_token": "other"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(
+            app.device_active(&phone).await,
+            "another token matches nothing"
+        );
+
+        let (s, resp) =
+            delete_devices(&app, "bob", serde_json::json!({"platform": "watchos"})).await;
+        assert_eq!(s, StatusCode::OK, "{resp}");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&resp).unwrap(),
+            serde_json::json!({"removed": [watch]})
+        );
+        assert!(!app.device_active(&watch).await);
+        assert!(app.device_active(&phone).await, "the phone stays");
+        assert!(
+            app.device_active("alice-watch").await,
+            "another user's watch stays"
+        );
+        // Gone for good: a repeat removes nothing.
+        let (_, resp) =
+            delete_devices(&app, "bob", serde_json::json!({"platform": "watchos"})).await;
+        assert_eq!(resp, r#"{"removed":[]}"#);
+
+        let (s, resp) = delete_devices(
+            &app,
+            "bob",
+            serde_json::json!({"platform": "android", "push_token": "phone-token"}),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{resp}");
+        assert!(!app.device_active(&phone).await);
+        assert!(
+            app.device_active("alice-phone").await,
+            "the same token is another user's"
+        );
     }
 
     #[tokio::test]

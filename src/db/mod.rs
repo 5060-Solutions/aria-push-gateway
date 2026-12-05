@@ -329,6 +329,26 @@ impl Database {
         Ok(())
     }
 
+    /// `user_id`'s active devices of `platform`, narrowed to `push_token` when
+    /// one is given (a device with no token is matched only by platform).
+    pub async fn active_devices_matching(
+        &self,
+        user_id: &str,
+        platform: &str,
+        push_token: Option<&str>,
+    ) -> anyhow::Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM devices WHERE user_id = ? AND platform = ? AND active = TRUE \
+               AND (? IS NULL OR push_token = ?)",
+        )
+        .bind(user_id)
+        .bind(platform)
+        .bind(push_token)
+        .bind(push_token)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// Update last_register_at timestamp for a device (heartbeat/keepalive).
     pub async fn touch_device(&self, id: &str) -> anyhow::Result<()> {
         sqlx::query("UPDATE devices SET last_register_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")

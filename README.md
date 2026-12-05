@@ -385,6 +385,7 @@ The JWT signing secret (`auth.secret`) is never accepted as `api_key`.
 | `POST` | `/v1/devices` | Register a device for push |
 | `GET` | `/v1/devices/{id}` | Get device + SIP registration status |
 | `DELETE` | `/v1/devices/{id}` | Unregister device |
+| `DELETE` | `/v1/devices` | Unregister the caller's devices by `platform` (and `push_token`) |
 | `POST` | `/v1/devices/{id}/heartbeat` | Force a fresh SIP REGISTER after a network change |
 
 Fields that end up in SIP messages are validated, and anything else gets
@@ -407,7 +408,7 @@ instance. It never touches another user's
 devices: if another user has an active device with the same push token, both
 registrations are kept and a warning is logged.
 
-`GET`, `DELETE` and `heartbeat` answer `404` for a device that doesn't exist
+`DELETE /v1/devices` takes `{"platform", "push_token"}` and removes the caller's own active devices of that platform (with that token; `push_token` is required for `ios`/`android`, optional for a watch, which matches by platform alone): SIP registration ended, pushes stopped, `200 {"removed": [ids]}` (`[]` when nothing matched, `400` for a bad platform or a phone with no token). The PBX calls it with a token it issued for the extension when an app unregisters a device. `GET`, `DELETE` and `heartbeat` answer `404` for a device that doesn't exist
 or isn't the caller's. `DELETE` answers `204` on success; `heartbeat` answers
 `204`, `410` for an unregistered (inactive) device, or `502` if the SIP
 re-registration fails.
