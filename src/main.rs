@@ -39,6 +39,8 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
+    sip::transport::install_default_crypto_provider();
+
     let cli = Cli::parse();
     let config = config::GatewayConfig::load(&cli.config)?;
 

@@ -159,7 +159,7 @@ impl TlsClient {
     }
 
     fn with_roots(roots: rustls::RootCertStore) -> anyhow::Result<Self> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)
@@ -168,6 +168,17 @@ impl TlsClient {
             connector: tokio_rustls::TlsConnector::from(Arc::new(config)),
         })
     }
+}
+
+/// Makes aws-lc-rs the process-wide rustls provider, once.
+///
+/// Its default key exchange groups lead with the hybrid post-quantum group
+/// X25519MLKEM768 (rustls `prefer-post-quantum`). `reqwest` builds its
+/// rustls configs from the process default, so this is what makes outbound
+/// HTTPS to APNs, FCM and the PBX API offer it too. Idempotent.
+pub fn install_default_crypto_provider() {
+    // Err means a provider is already installed, which is fine.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 }
 
 /// The name a TLS target's certificate is checked against.
@@ -748,6 +759,87 @@ fn rewrite_for_transport(buf: &[u8], transport: Transport) -> Bytes {
 mod tests {
     use super::*;
 
+    /// A rustls server config presenting a self-signed certificate for
+    /// `pq.test`, offering only the given key exchange groups.
+    fn pq_server(
+        kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    ) -> (
+        tokio_rustls::TlsAcceptor,
+        rustls_pki_types::CertificateDer<'static>,
+    ) {
+        let params = rcgen::CertificateParams::new(vec!["pq.test".to_string()]).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups,
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls_pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+            .unwrap();
+        (
+            tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+            cert.der().clone(),
+        )
+    }
+
+    /// Handshakes `connector` against `acceptor` over an in-memory pipe;
+    /// the server's negotiated group, or the first error from either side.
+    async fn handshake(
+        connector: tokio_rustls::TlsConnector,
+        acceptor: tokio_rustls::TlsAcceptor,
+    ) -> anyhow::Result<rustls::NamedGroup> {
+        let (c, s) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let tls = acceptor.accept(s).await?;
+            let group = tls
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name());
+            anyhow::Ok(group)
+        });
+        let name = rustls_pki_types::ServerName::try_from("pq.test").unwrap();
+        let client = connector.connect(name, c).await;
+        let group = server.await??;
+        client?;
+        group.ok_or_else(|| anyhow::anyhow!("no group negotiated"))
+    }
+
+    #[tokio::test]
+    async fn the_sip_tls_client_negotiates_x25519mlkem768() {
+        let (acceptor, roots) =
+            pq_server(vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]);
+        let mut store = rustls::RootCertStore::empty();
+        store.add(roots).unwrap();
+        let client = TlsClient::with_roots(store).unwrap();
+        let group = handshake(client.connector, acceptor).await.unwrap();
+        assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
+    }
+
+    #[tokio::test]
+    async fn a_ring_client_cannot_meet_a_post_quantum_only_server() {
+        let (acceptor, roots) =
+            pq_server(vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]);
+        let mut store = rustls::RootCertStore::empty();
+        store.add(roots).unwrap();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(store)
+        .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+        assert!(handshake(connector, acceptor).await.is_err());
+    }
+
     #[test]
     fn keepalives_run_at_80_to_100_percent_of_the_flow_timer() {
         assert_eq!(keepalive_interval(None, 0.5), DEFAULT_KEEPALIVE);
@@ -816,6 +908,50 @@ mod tests {
         assert_eq!(
             tls_server_name("sip.ariaroute.com", "xsip.ariaroute.com"),
             "sip.ariaroute.com"
+        );
+    }
+
+    #[tokio::test]
+    async fn outbound_https_through_reqwest_negotiates_x25519mlkem768() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        install_default_crypto_provider();
+        let (acceptor, cert) = pq_server(vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let group = tls
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|g| g.name());
+            let mut buf = [0u8; 1024];
+            let _ = tls.read(&mut buf).await.unwrap();
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+            let _ = tls.shutdown().await;
+            group
+        });
+        let client = reqwest::Client::builder()
+            .use_rustls_tls()
+            .add_root_certificate(reqwest::Certificate::from_der(cert.as_ref()).unwrap())
+            .resolve("pq.test", ([127, 0, 0, 1], port).into())
+            .build()
+            .unwrap();
+        let body = client
+            .get(format!("https://pq.test:{port}/"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body, "ok");
+        assert_eq!(
+            server.await.unwrap(),
+            Some(rustls::NamedGroup::X25519MLKEM768)
         );
     }
 }
