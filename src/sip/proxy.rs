@@ -1245,12 +1245,16 @@ impl SipProxyManager {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(
-                        call_id = %call_id,
-                        device = %device_id,
-                        push_ms,
-                        "Push failed — answering 480: {e}"
-                    );
+                    if matches!(e, crate::push::PushError::NoPushToken) {
+                        tracing::debug!(call_id = %call_id, device = %device_id, "Device has no push token — answering 480");
+                    } else {
+                        tracing::warn!(
+                            call_id = %call_id,
+                            device = %device_id,
+                            push_ms,
+                            "Push failed — answering 480: {e}"
+                        );
+                    }
                     handoff.fail_pending(&call_token, e.sip_reason_text()).await;
                 }
             }

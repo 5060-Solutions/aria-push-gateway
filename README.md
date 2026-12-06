@@ -385,6 +385,7 @@ The JWT signing secret (`auth.secret`) is never accepted as `api_key`.
 | `POST` | `/v1/devices` | Register a device for push |
 | `GET` | `/v1/devices/{id}` | Get device + SIP registration status |
 | `DELETE` | `/v1/devices/{id}` | Unregister device |
+| `DELETE` | `/v1/devices` | Unregister the caller's devices by `platform` (and `push_token`) |
 | `POST` | `/v1/devices/{id}/heartbeat` | Force a fresh SIP REGISTER after a network change |
 
 Fields that end up in SIP messages are validated, and anything else gets
@@ -394,7 +395,7 @@ Fields that end up in SIP messages are validated, and anything else gets
 - `sip_auth_username`: a user, optionally `user@host`;
 - `sip_transport`: `udp`, `tcp`, `tls` or `auto` (see [Transport to the PBX](#transport-to-the-pbx));
 - `sip_display_name` and `sip_password`: no control characters;
-- `platform`: `ios` or `android`.
+- `platform`: `ios`, `android`, `watchos` or `wearos`. A watch is a device of its own next to the same extension's phone: `watchos` pushes go through APNs and `wearos` through FCM (the same project and package as the phone app), each to the device's own `push_token`, and a watch's `bundle_id` (`com.solutions5060.aria.ios.watchkitapp`) names the APNs topic (`<bundle_id>.voip` for call pushes). Registering a watch replaces only the caller's earlier watch devices for the same SIP username, never the phone, and registering a phone never replaces a watch. `push_token` is required for a phone (400 without) and optional for a watch: absent or empty stores no token, no push is ever attempted to such a device (a call push answers the PBX 480 `No push token`, `POST /v1/notify` counts it as `skipped`), and since no token identifies it, each registration is a device of its own with a new id (the one returned is its `+sip.instance`) and replaces the caller's earlier watch.
 
 The display name is always sent as an escaped quoted string.
 
@@ -407,7 +408,7 @@ instance. It never touches another user's
 devices: if another user has an active device with the same push token, both
 registrations are kept and a warning is logged.
 
-`GET`, `DELETE` and `heartbeat` answer `404` for a device that doesn't exist
+`DELETE /v1/devices` takes `{"platform", "push_token"}` and removes the caller's own active devices of that platform (with that token; `push_token` is required for `ios`/`android`, optional for a watch, which matches by platform alone): SIP registration ended, pushes stopped, `200 {"removed": [ids]}` (`[]` when nothing matched, `400` for a bad platform or a phone with no token). The PBX calls it with a token it issued for the extension when an app unregisters a device. `GET`, `DELETE` and `heartbeat` answer `404` for a device that doesn't exist
 or isn't the caller's. `DELETE` answers `204` on success; `heartbeat` answers
 `204`, `410` for an unregistered (inactive) device, or `502` if the SIP
 re-registration fails.
@@ -452,14 +453,17 @@ Android the FCM `push_token` serves both.
 Like `/v1/auth/token`, it takes `api_key` (the `TOKEN_ISSUER_KEY`) in the
 body and needs no bearer token.
 
-**Body:** `{"api_key", "user_id", "kind": "message", "title", "body"?, "thread_id"?, "category"?, "data"?: {string: string}}`
+**Body:** `{"api_key", "user_id", "kind": "message", "title", "body"?, "thread_id"?, "category"?, "data"?: {string: string}, "skip_device_ids"?: [string]}`
 
 The alert is an ordinary notification (APNs `alert`, FCM notification message),
 never a VoIP push. `data` is delivered beside it (at most 20 entries; `aps` is
 reserved). `body` is optional so a backend can leave message text out of
 Apple's and Google's systems. `category` is optional, 1 to 64 characters of
 `[A-Z_]`; the gateway puts it in `aps.category` on iOS and leaves FCM
-unchanged.
+unchanged. `skip_device_ids` (at most 32) names devices of that user that get no
+alert, by the id registration returned (the `+sip.instance` their REGISTER
+carries); the PBX uses it to withhold a watch while the person's phone is
+nearby. They count as `skipped`; an id that is not the user's device is ignored.
 
 **Response:** `{"sent", "failed", "skipped"}`: devices the provider accepted,
 devices it refused or could not be reached for, and devices that cannot take an

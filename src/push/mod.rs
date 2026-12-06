@@ -46,6 +46,9 @@ pub enum PushError {
     /// An iOS device with no alert token: its push token is a PushKit one,
     /// which cannot show an alert.
     NoAlertToken,
+    /// The device registered with no push token (a watch before on-watch
+    /// calling): there is nothing to push to, and that is not a failure.
+    NoPushToken,
     /// The device has a platform the gateway can't push to.
     UnknownPlatform(String),
     /// The provider credential (APNs JWT, FCM access token) couldn't be had.
@@ -69,6 +72,7 @@ impl std::fmt::Display for PushError {
             Self::NoDevice => write!(f, "device not registered for push"),
             Self::NotConfigured(p) => write!(f, "{p} not configured"),
             Self::NoAlertToken => write!(f, "device has no alert token"),
+            Self::NoPushToken => write!(f, "device has no push token"),
             Self::UnknownPlatform(p) => write!(f, "unknown platform: {p}"),
             Self::Credentials(e) => write!(f, "push credentials unavailable: {e}"),
             Self::Rejected {
@@ -90,6 +94,7 @@ impl PushError {
             Self::NoDevice => "No push device registered",
             Self::NotConfigured(_) => "Push provider not configured",
             Self::NoAlertToken => "No alert token",
+            Self::NoPushToken => "No push token",
             Self::UnknownPlatform(_) => "Unsupported device platform",
             Self::Credentials(_) => "Push credentials unavailable",
             Self::Rejected { .. } => "Push rejected by provider",
@@ -280,6 +285,19 @@ fn apns_alert_payload(alert: &Alert) -> serde_json::Value {
 
 /// The FCM message for an alert: a notification the system shows by itself,
 /// with the app's data beside it.
+/// The APNs topic for a push to `device`: its own `bundle_id` when it has one
+/// (the Apple Watch app's `com.solutions5060.aria.ios.watchkitapp` is a topic
+/// of its own, not the phone app's), else the gateway's configured bundle;
+/// call pushes add the `.voip` suffix.
+fn apns_topic(device: &DeviceRecord, default_bundle: &str, voip: bool) -> String {
+    let bundle = device.bundle_id.as_deref().unwrap_or(default_bundle);
+    if voip {
+        format!("{bundle}.voip")
+    } else {
+        bundle.to_owned()
+    }
+}
+
 fn fcm_alert_message(token: &str, alert: &Alert) -> serde_json::Value {
     let mut notification = serde_json::json!({ "title": alert.title });
     if let Some(body) = &alert.body {
@@ -402,13 +420,16 @@ impl PushManager {
             let devices = self.devices.read().await;
             devices.get(device_id).cloned().ok_or(PushError::NoDevice)?
         };
+        if device.push_token.is_empty() {
+            return Err(PushError::NoPushToken);
+        }
 
         match device.platform.as_str() {
-            "ios" => {
+            "ios" | "watchos" => {
                 self.send_apns(&device, call_token, caller_uri, caller_name, extras)
                     .await
             }
-            "android" => {
+            "android" | "wearos" => {
                 self.send_fcm(&device, call_token, caller_uri, caller_name, extras)
                     .await
             }
@@ -418,9 +439,12 @@ impl PushManager {
 
     /// Send an alert notification to `device`.
     pub async fn send_alert(&self, device: &DeviceRecord, alert: &Alert) -> Result<(), PushError> {
+        if device.push_token.is_empty() && device.alert_token.is_none() {
+            return Err(PushError::NoPushToken);
+        }
         match device.platform.as_str() {
-            "ios" => self.send_apns_alert(device, alert).await,
-            "android" => self.send_fcm_alert(device, alert).await,
+            "ios" | "watchos" => self.send_apns_alert(device, alert).await,
+            "android" | "wearos" => self.send_fcm_alert(device, alert).await,
             _ => Err(PushError::UnknownPlatform(device.platform.clone())),
         }
     }
@@ -434,7 +458,7 @@ impl PushManager {
         let jwt = Self::get_apns_jwt(apns)
             .await
             .map_err(|e| PushError::Credentials(e.to_string()))?;
-        let topic = device.bundle_id.as_deref().unwrap_or(&apns.bundle_id);
+        let topic = apns_topic(device, &apns.bundle_id, false);
         let resp = apns
             .http
             .post(format!("{}/3/device/{}", apns.host, token))
@@ -510,7 +534,7 @@ impl PushManager {
             .map_err(|e| PushError::Credentials(e.to_string()))?;
 
         let url = format!("{}/3/device/{}", apns.host, device.push_token);
-        let topic = device.bundle_id.as_deref().unwrap_or(&apns.bundle_id);
+        let topic = apns_topic(device, &apns.bundle_id, true);
 
         let resp = apns
             .http
@@ -518,7 +542,7 @@ impl PushManager {
             .header("authorization", format!("bearer {}", jwt))
             .header("apns-push-type", "voip")
             .header("apns-priority", "10")
-            .header("apns-topic", format!("{}.voip", topic))
+            .header("apns-topic", topic)
             .json(&payload)
             .send()
             .await
@@ -1102,6 +1126,70 @@ mod tests {
             m["message"]["android"]["notification"]["tag"],
             "did:+15551230000"
         );
+    }
+
+    #[tokio::test]
+    async fn a_device_with_no_push_token_is_never_pushed_to() {
+        let manager = PushManager::new_noop();
+        for platform in ["watchos", "wearos"] {
+            let mut watch = test_device("w", platform);
+            watch.push_token = String::new();
+            let alert = Alert {
+                title: "t".into(),
+                body: Some("b".into()),
+                thread_id: None,
+                category: None,
+                data: Default::default(),
+            };
+            // No provider is configured, so anything but NoPushToken would be
+            // NotConfigured: the check comes first.
+            assert!(matches!(
+                manager.send_alert(&watch, &alert).await,
+                Err(PushError::NoPushToken)
+            ));
+            manager.register_device(watch).await;
+            let extras = IncomingCallExtras::default();
+            assert!(matches!(
+                manager
+                    .send_incoming_call("w", "call", "sip:a@b", None, &extras)
+                    .await,
+                Err(PushError::NoPushToken)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_watch_pushes_to_its_own_apns_topic() {
+        let phone = test_device("p", "ios");
+        let mut watch = test_device("w", "watchos");
+        watch.bundle_id = Some("com.solutions5060.aria.ios.watchkitapp".into());
+        assert_eq!(
+            apns_topic(&phone, "com.solutions5060.aria.ios", true),
+            "com.solutions5060.aria.ios.voip"
+        );
+        assert_eq!(
+            apns_topic(&watch, "com.solutions5060.aria.ios", true),
+            "com.solutions5060.aria.ios.watchkitapp.voip"
+        );
+        assert_eq!(
+            apns_topic(&watch, "com.solutions5060.aria.ios", false),
+            "com.solutions5060.aria.ios.watchkitapp"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wear_os_device_is_pushed_through_fcm_like_android() {
+        let fcm = mock::MockFcm::start().await;
+        let manager = fcm.manager("dev").await;
+        manager
+            .send_alert(&test_device("dev", "wearos"), &alert())
+            .await
+            .unwrap();
+        let err = manager
+            .send_alert(&test_device("w", "watchos"), &alert())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PushError::NoAlertToken), "{err}");
     }
 
     #[tokio::test]
