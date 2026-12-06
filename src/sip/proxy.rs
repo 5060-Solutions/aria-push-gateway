@@ -1245,12 +1245,16 @@ impl SipProxyManager {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(
-                        call_id = %call_id,
-                        device = %device_id,
-                        push_ms,
-                        "Push failed — answering 480: {e}"
-                    );
+                    if matches!(e, crate::push::PushError::NoPushToken) {
+                        tracing::debug!(call_id = %call_id, device = %device_id, "Device has no push token — answering 480");
+                    } else {
+                        tracing::warn!(
+                            call_id = %call_id,
+                            device = %device_id,
+                            push_ms,
+                            "Push failed — answering 480: {e}"
+                        );
+                    }
                     handoff.fail_pending(&call_token, e.sip_reason_text()).await;
                 }
             }
@@ -3320,7 +3324,16 @@ Content-Length: 0\r\n\r\n";
         SipProxyManager::handle_message(&r.reg, &bye, r.pbx_addr)
             .await
             .unwrap();
+        // The 200 to the BYE is on its way to the socket: wait for it, so that
+        // what `nothing_arrives` watches for can only be an answer to the REFER.
         let mut buf = [0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(2), r.pbx.recv(&mut buf))
+            .await
+            .expect("the BYE is answered")
+            .unwrap();
+        let answer = String::from_utf8_lossy(&buf[..n]).to_string();
+        assert!(answer.starts_with("SIP/2.0 200"), "{answer}");
+        assert!(answer.contains("BYE"), "{answer}");
         while r.pbx.try_recv(&mut buf).is_ok() {}
         SipProxyManager::handle_message(&r.reg, &originate_refer(&ok, 3, "1002"), r.pbx_addr)
             .await
