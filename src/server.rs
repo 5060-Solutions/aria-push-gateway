@@ -401,7 +401,13 @@ fn validate_registration(req: &mut RegisterDeviceRequest) -> Result<(), StatusCo
             .is_none_or(|u| u.is_empty() || validate::is_valid_auth_user(u))
         && validate::is_valid_display_name(&req.sip_display_name)
         && !req.sip_password.chars().any(char::is_control)
-        && req.sip_port != 0;
+        && req.sip_port != 0
+        // An Apple Watch app is a topic of its own: its pushes cannot fall
+        // back to the phone app's bundle, so one that registers a token
+        // names its bundle.
+        && !(req.platform == "watchos"
+            && !req.push_token.is_empty()
+            && req.bundle_id.as_deref().is_none_or(str::is_empty));
     if !valid {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -2218,6 +2224,34 @@ Content-Length: 0\r\n\r\n";
     }
 
     #[tokio::test]
+    async fn a_watchos_registration_with_a_push_token_must_name_its_bundle() {
+        let app = test_app(Some(ISSUER_KEY)).await;
+        let pbx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // The phone app's topic is not the watch app's: no bundle, no fallback.
+        for extra in [
+            serde_json::json!({"push_token": "tok"}),
+            serde_json::json!({"push_token": "tok", "bundle_id": ""}),
+        ] {
+            let (s, _) = post_raw_device(&app, "watchos", extra.clone(), &pbx).await;
+            assert_eq!(s, StatusCode::BAD_REQUEST, "{extra}");
+        }
+        // With its bundle, or with no token at all, it registers.
+        let (s, resp) = post_raw_device(
+            &app,
+            "watchos",
+            serde_json::json!({
+                "push_token": "tok",
+                "bundle_id": "com.solutions5060.aria.ios.watchkitapp",
+            }),
+            &pbx,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{resp}");
+        let (s, _) = post_raw_device(&app, "watchos", serde_json::json!({}), &pbx).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn a_second_watch_replaces_the_first_but_not_the_phone() {
         let app = test_app(Some(ISSUER_KEY)).await;
         let pbx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -2227,6 +2261,7 @@ Content-Length: 0\r\n\r\n";
         let jwt = auth::create_token("bob", JWT_SECRET, 3600).unwrap();
         let body = serde_json::json!({
             "platform": "watchos", "push_token": "new-watch-token",
+            "bundle_id": "com.solutions5060.aria.ios.watchkitapp",
             "sip_username": "1001", "sip_password": "pw", "sip_domain": "pbx.example.com",
             "sip_registrar": "127.0.0.1", "sip_port": pbx.local_addr().unwrap().port(),
         });
