@@ -545,3 +545,118 @@ async fn requests_on_a_stream_are_not_retransmitted() {
         "retransmitted on a reliable transport: {again:?}"
     );
 }
+
+/// TLS nodes behind `sip.test` whose certificates name only the nodes, and
+/// a manager whose fallback registrar is `sip.test` (or none).
+async fn fallback_cluster(fallback: Option<&str>) -> (Arc<Node>, Arc<Node>, Arc<SipProxyManager>) {
+    let ca = TestCa::new("Aria test CA");
+    let n1 = Node::start(Some(ca.acceptor(&["node1.sip.test"]))).await;
+    let n2 = Node::start(Some(ca.acceptor(&["node2.sip.test"]))).await;
+    let resolver = SrvResolver::with_static(dns(
+        "_sips._tcp",
+        &[("node1.sip.test", n1.port), ("node2.sip.test", n2.port)],
+    ))
+    .with_fallback_registrar(fallback.map(str::to_string));
+    let mgr = SipProxyManager::new()
+        .with_resolver(resolver)
+        .with_tls(TlsClient::trusting_only(ca.pem().as_bytes()).unwrap())
+        .with_refresh_after(Duration::from_secs(60))
+        .with_test_timing(timing());
+    (n1, n2, Arc::new(mgr))
+}
+
+/// An iPhone set up by hand: its registrar is the tenant domain, which has
+/// no DNS records at all.
+fn tenant_account() -> SipAccountConfig {
+    let mut a = account("tls");
+    a.domain = "tenant.invalid".into();
+    a.registrar = Some("tenant.invalid".into());
+    a
+}
+
+#[tokio::test]
+async fn an_unknown_registrar_registers_through_the_fallback_registrar() {
+    let (n1, n2, mgr) = fallback_cluster(Some("sip.test")).await;
+    mgr.register_device(
+        "dev1".into(),
+        tenant_account(),
+        Arc::new(PushManager::new_noop()),
+        Arc::new(HandoffManager::new()),
+    )
+    .await
+    .unwrap();
+    wait_for("registered on node1", Duration::from_secs(3), || {
+        n1.registers() >= 1
+    })
+    .await;
+    // TLS to node1, checked against node1's own name (its certificate names
+    // nothing else); the SIP itself is still for the tenant.
+    let register = n1.next_seen("REGISTER").await;
+    assert!(
+        register.starts_with("REGISTER sip:tenant.invalid SIP/2.0\r\n"),
+        "{register}"
+    );
+    assert!(register.contains("Via: SIP/2.0/TLS "), "{register}");
+    let to = message::extract_header(&register, "To").unwrap();
+    let from = message::extract_header(&register, "From").unwrap();
+    assert!(to.contains("sip:1001@tenant.invalid"), "{to}");
+    assert!(from.contains("sip:1001@tenant.invalid"), "{from}");
+    assert!(!register.contains("sip.test"), "{register}");
+    assert_eq!(mgr.get_status("dev1").await.as_deref(), Some("registered"));
+
+    // Failover moves to node2, verified as node2.
+    n1.kill();
+    wait_for("re-registered on node2", Duration::from_secs(3), || {
+        n2.registers() >= 1
+    })
+    .await;
+    let register = n2.next_seen("REGISTER").await;
+    assert!(register.starts_with("REGISTER sip:tenant.invalid SIP/2.0\r\n"));
+}
+
+#[tokio::test]
+async fn without_a_fallback_an_unknown_registrar_still_fails() {
+    let (n1, _n2, mgr) = fallback_cluster(None).await;
+    let err = mgr
+        .register_device(
+            "dev1".into(),
+            tenant_account(),
+            Arc::new(PushManager::new_noop()),
+            Arc::new(HandoffManager::new()),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("tenant.invalid"), "{err:#}");
+    assert_eq!(n1.registers(), 0);
+}
+
+#[tokio::test]
+async fn an_outgoing_call_from_an_unknown_registrar_goes_to_the_fallback() {
+    let (n1, _n2, mgr) = fallback_cluster(Some("sip.test")).await;
+    let sdp = "v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio 4000 RTP/AVP 0\r\n";
+    let call = tokio::spawn({
+        let mgr = mgr.clone();
+        async move {
+            mgr.originate_call(
+                "2000@tenant.invalid",
+                sdp,
+                &tenant_account(),
+                "user1",
+                None,
+                Arc::new(HandoffManager::new()),
+            )
+            .await
+        }
+    });
+    // node1's certificate names only node1: the INVITE arriving at all
+    // shows TLS was checked against the SRV target.
+    let invite = n1.next_seen("INVITE").await;
+    call.abort();
+    assert!(
+        invite.starts_with("INVITE sip:2000@tenant.invalid SIP/2.0\r\n"),
+        "{invite}"
+    );
+    assert!(invite.contains("Via: SIP/2.0/TLS "), "{invite}");
+    let from = message::extract_header(&invite, "From").unwrap();
+    assert!(from.contains("sip:1001@tenant.invalid"), "{from}");
+}

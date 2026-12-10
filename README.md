@@ -176,7 +176,9 @@ certificate is checked against the SRV target's host name when it is the SIP
 domain or a name under it (`node1.sip.ariaroute.com` for `sip.ariaroute.com`).
 Otherwise it is checked against the domain itself (RFC 5922), so an
 unauthenticated SRV answer cannot point at a host that merely has some valid
-certificate.
+certificate. A registration that went through `[sip] fallback_registrar` (see
+[Self-Hosting](#self-hosting)) is checked the same way against the fallback
+registrar, not the device's.
 
 **Flows (TCP/TLS).** Each registration holds one connection to the registrar
 it is on, and outgoing calls open their own. Messages are framed by
@@ -684,6 +686,7 @@ The gateway is designed to be self-hosted. Requirements:
 - **SIP sources:** A registration accepts SIP only from the IPs its registrar resolves to, and an outgoing call only from the IPs of the server it dialled, on any source port. Anything else is dropped and logged. Spoofed in-dialog requests from an accepted IP are still refused: they must match the dialog's Call-ID and both tags and arrive on the socket that owns the dialog.
   - **Floating IPs and multi-node PBXs:** a PBX bound to `0.0.0.0` behind a floating/reserved IP (e.g. a DigitalOcean reserved IP) sends from the droplet's own address, not the resolved one. A host with several addresses, or several proxy nodes (NOTIFY/MESSAGE from another node), behaves the same way. List those source addresses in `TRUSTED_SIP_SOURCES` (env) or `[sip] trusted_sources` (gateway.toml) as comma-separated IPs/CIDRs, e.g. `TRUSTED_SIP_SOURCES="10.10.0.0/16,203.0.113.7"`. A blank env value falls back to the config, and an invalid entry stops startup. Without this, those deployments drop every incoming call.
   - **Private link to the PBX:** `[sip.address_overrides]` maps a resolved hostname (SRV target) or IP to the address to actually send to, e.g. `"node1.sip.example.com" = "10.8.0.1"`. It is applied after SRV resolution, so priority, weight and failover across nodes are kept. The gateway's Via/Contact then carry its local address on that route, the PBX registers that as the device's address, and the PBX's requests come back the same way. Mapped addresses are trusted as senders even when private; the public addresses they replace are not. An invalid entry stops startup.
+- **Registrars without DNS:** `[sip] fallback_registrar = "sip.example.com"` registers a device whose `sip_registrar` (or `sip_domain`) has no SIP records in DNS at all through that registrar instead. That is the case for a phone set up by hand with a tenant domain as its server. "No records" means the SRV names for its transport and its A/AAAA all answer NXDOMAIN or empty. A timeout or SERVFAIL is not enough, and neither are SRV records whose targets do not resolve. A device whose own registrar resolves never uses the fallback. Only the network target changes: the REGISTER and INVITE keep the device's registrar and domain in the request URI, To and From, while TLS is checked against the fallback's SRV targets (`node1.sip.example.com`) and `[sip.address_overrides]` still applies to them. It covers new registrations, the restore at startup and outgoing calls. The gateway logs a warning the first time each device falls back, naming both hosts. Unset, such devices fail to register as before.
 - **Database:** Uses SQLite (no external database needed). The file is created automatically.
 - **Push credentials:** You need an APNs auth key (`.p8` file) for iOS and/or a Firebase service account JSON for Android.
 - **Token issuer key:** Set `TOKEN_ISSUER_KEY` (or `auth.token_issuer_key`) and share it only with the Aria PBX API. Keep it distinct from `auth.secret`.
