@@ -239,6 +239,99 @@ pub fn parse_originate(msg: &str) -> Option<Originate> {
     })
 }
 
+/// The longest `X-Aria-Caller-Verification` value the gateway reads.
+pub const CALLER_VERIFICATION_MAX: usize = 64;
+
+/// The STIR/SHAKEN result the PBX vouches for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VerificationResult {
+    Passed,
+    Failed,
+    None,
+}
+
+impl VerificationResult {
+    /// The wire spelling (lower case).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::None => "none",
+        }
+    }
+}
+
+/// What the PBX's `X-Aria-Caller-Verification` header says about a call from
+/// a carrier: the result and, when there is one, the attestation level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct CallerVerification {
+    pub result: VerificationResult,
+    /// `A`, `B` or `C`, upper case; omitted when there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attest: Option<char>,
+}
+
+/// Parse a message's `X-Aria-Caller-Verification` header,
+/// `<passed|failed|none>[; attest=A|B|C][; source=...]`, strictly. The result
+/// is one of the three words and `attest` one of `A`, `B`, `C` (both ASCII,
+/// any case on input); `source` and every other parameter are dropped.
+/// Anything else is `None`, never a guess: an unknown result or attestation,
+/// an empty segment, a repeated `attest`, control characters, a value over
+/// 64 bytes, or a second header with a different value. An absent header is
+/// `None` too (an internal call carries none).
+pub fn parse_caller_verification(msg: &str) -> Option<CallerVerification> {
+    if has_bare_line_break(msg) {
+        tracing::debug!("Ignoring caller verification: bare line break in the headers");
+        return None;
+    }
+    let all = extract_all_headers(msg, "X-Aria-Caller-Verification");
+    if all.is_empty() {
+        return None;
+    }
+    let mut parsed = all.iter().map(|v| parse_caller_verification_value(v));
+    let first = parsed.next().flatten();
+    if first.is_none() || parsed.any(|p| p != first) {
+        tracing::debug!("Ignoring caller verification: malformed or conflicting header");
+        return None;
+    }
+    first
+}
+
+fn parse_caller_verification_value(value: &str) -> Option<CallerVerification> {
+    if value.len() > CALLER_VERIFICATION_MAX
+        || value
+            .chars()
+            .any(|c| (c.is_control() && c != ' ' && c != '\t') || !c.is_ascii())
+    {
+        return None;
+    }
+    let mut parts = value.split(';').map(str::trim);
+    let result = match parts.next()?.to_ascii_lowercase().as_str() {
+        "passed" => VerificationResult::Passed,
+        "failed" => VerificationResult::Failed,
+        "none" => VerificationResult::None,
+        _ => return None,
+    };
+    let mut attest = None;
+    for part in parts {
+        let (name, val) = part.split_once('=')?;
+        if name.trim().eq_ignore_ascii_case("attest") {
+            if attest.is_some() {
+                return None;
+            }
+            attest = Some(match val.trim().to_ascii_uppercase().as_str() {
+                "A" => 'A',
+                "B" => 'B',
+                "C" => 'C',
+                _ => return None,
+            });
+        }
+    }
+    Some(CallerVerification { result, attest })
+}
+
 /// The user part of a message's `Refer-To` (`<sip:+1555@pbx>`, with or
 /// without brackets or URI parameters), or `None` when it is not a
 /// `sip:`/`sips:` URI.
