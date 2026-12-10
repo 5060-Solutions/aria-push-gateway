@@ -1,8 +1,8 @@
 name: Build & Publish
 
+# Manual only: a merge does not start a run. Hosted minutes are the budget,
+# and production deploys are done from a workstation (see README "Deploying").
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 concurrency:
