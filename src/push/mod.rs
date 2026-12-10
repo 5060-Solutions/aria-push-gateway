@@ -193,6 +193,9 @@ struct ApnsPayload {
     /// Where the app is asked to call.
     #[serde(rename = "originateTo", skip_serializing_if = "Option::is_none")]
     originate_to: Option<String>,
+    /// The PBX's `X-Aria-Caller-Verification` result for a carrier call.
+    #[serde(rename = "callerVerification", skip_serializing_if = "Option::is_none")]
+    caller_verification: Option<message::CallerVerification>,
 }
 
 /// What the PBX's INVITE adds beyond the caller: the headers the gateway
@@ -208,6 +211,9 @@ pub struct IncomingCallExtras {
     /// `X-Aria-Originate`: the PBX asks the device to place a call to a
     /// number. Parsed strictly; an INVITE with a malformed one has none.
     pub originate: Option<message::Originate>,
+    /// `X-Aria-Caller-Verification`: the STIR/SHAKEN result of a carrier
+    /// call. Parsed strictly; absent or malformed means none.
+    pub caller_verification: Option<message::CallerVerification>,
 }
 
 impl IncomingCallExtras {
@@ -230,6 +236,7 @@ impl IncomingCallExtras {
                 .map(|n| message::clean_header_text(&n, message::HOLD_RETURN_NAME_MAX))
                 .filter(|n| !n.is_empty()),
             originate: message::parse_originate(raw),
+            caller_verification: message::parse_caller_verification(raw),
         }
     }
 }
@@ -858,6 +865,7 @@ fn apns_payload(
         hold_return_name: extras.hold_return_name.clone(),
         originate_id: extras.originate.as_ref().map(|o| o.id.clone()),
         originate_to: extras.originate.as_ref().map(|o| o.to.clone()),
+        caller_verification: extras.caller_verification,
     }
 }
 
@@ -888,6 +896,12 @@ fn fcm_data(
     if let Some(o) = &extras.originate {
         data.insert("originateId".into(), o.id.as_str().into());
         data.insert("originateTo".into(), o.to.as_str().into());
+    }
+    if let Some(v) = &extras.caller_verification {
+        data.insert("callerVerification".into(), v.result.as_str().into());
+        if let Some(a) = v.attest {
+            data.insert("callerAttest".into(), a.to_string().into());
+        }
     }
     data
 }
@@ -1365,6 +1379,153 @@ mod tests {
         assert_eq!(moved["moveId"], "m-1");
         assert_eq!(moved["moveFrom"], "Bob");
         assert_eq!(moved["type"], "incoming_call");
+    }
+
+    fn verification_invite(headers: &str) -> String {
+        format!("INVITE sip:a@b SIP/2.0\r\nSubject: x\r\n{headers}\r\n\r\n")
+    }
+
+    #[test]
+    fn caller_verification_reads_each_valid_form() {
+        for (value, result, attest) in [
+            ("passed", "passed", None),
+            ("passed; attest=A", "passed", Some("A")),
+            ("passed;attest=b;source=carrier", "passed", Some("B")),
+            (
+                "  PASSED ;  ATTEST = c  ; source=carrier",
+                "passed",
+                Some("C"),
+            ),
+            ("Failed", "failed", None),
+            ("failed; attest=C", "failed", Some("C")),
+            ("none", "none", None),
+            ("none; source=carrier", "none", None),
+            (
+                "passed; attest=A; foo=bar; source=carrier",
+                "passed",
+                Some("A"),
+            ),
+            ("passed;\tattest=A", "passed", Some("A")),
+        ] {
+            let raw = verification_invite(&format!("X-Aria-Caller-Verification: {value}"));
+            let extras = IncomingCallExtras::from_invite(&raw);
+            let v = extras
+                .caller_verification
+                .unwrap_or_else(|| panic!("{value}"));
+            assert_eq!(v.result.as_str(), result, "{value}");
+            assert_eq!(
+                v.attest.map(String::from),
+                attest.map(String::from),
+                "{value}"
+            );
+        }
+        // A folded header and a repeated identical header read the same.
+        let folded = verification_invite("X-Aria-Caller-Verification: passed;\r\n attest=A");
+        assert!(IncomingCallExtras::from_invite(&folded)
+            .caller_verification
+            .is_some());
+        let twice = verification_invite(
+            "X-Aria-Caller-Verification: passed; attest=A\r\nX-Aria-Caller-Verification: PASSED;attest=a",
+        );
+        assert!(IncomingCallExtras::from_invite(&twice)
+            .caller_verification
+            .is_some());
+    }
+
+    #[test]
+    fn caller_verification_invalid_forms_yield_nothing() {
+        let long = format!("passed; source={}", "x".repeat(80));
+        for value in [
+            "",
+            "maybe",
+            "passed attest=A",
+            "passed, failed",
+            "passed;",
+            "passed; ;attest=A",
+            "passed; attest=D",
+            "passed; attest=",
+            "passed; attest=AB",
+            "passed; attest=A; attest=B",
+            "passed; attest",
+            "pass\u{0}ed",
+            "passed\u{7}",
+            "p\u{e4}ssed",
+            "passed; source=\u{1b}[31m",
+            long.as_str(),
+        ] {
+            let raw = verification_invite(&format!("X-Aria-Caller-Verification: {value}"));
+            let extras = IncomingCallExtras::from_invite(&raw);
+            assert!(extras.caller_verification.is_none(), "{value:?}");
+            let apns = serde_json::to_value(apns_payload("t", "2000@pbx", None, &extras)).unwrap();
+            assert!(apns.get("callerVerification").is_none());
+            let fcm = fcm_data("t", "2000@pbx", None, &extras);
+            assert!(!fcm.contains_key("callerVerification") && !fcm.contains_key("callerAttest"));
+        }
+        // Different values in two headers, a bare line break: nothing.
+        for raw in [
+            verification_invite(
+                "X-Aria-Caller-Verification: passed; attest=A\r\nX-Aria-Caller-Verification: failed",
+            ),
+            verification_invite(
+                "X-Aria-Caller-Verification: passed; attest=A\r\nX-Aria-Caller-Verification: passed; attest=B",
+            ),
+            verification_invite(
+                "X-Aria-Caller-Verification: passed\r\nX-Aria-Caller-Verification: garbage",
+            ),
+            "INVITE sip:a@b SIP/2.0\r\nX-Aria-Caller-Verification: passed\rX-Evil: 1\r\n\r\n"
+                .to_string(),
+        ] {
+            assert!(
+                IncomingCallExtras::from_invite(&raw)
+                    .caller_verification
+                    .is_none(),
+                "{raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_internal_call_carries_no_caller_verification() {
+        let extras = IncomingCallExtras::from_invite("INVITE sip:a@b SIP/2.0\r\n\r\n");
+        assert!(extras.caller_verification.is_none());
+        let apns = serde_json::to_value(apns_payload("t", "2000@pbx", None, &extras)).unwrap();
+        assert!(apns.get("callerVerification").is_none());
+        let fcm = fcm_data("t", "2000@pbx", None, &extras);
+        assert!(!fcm.contains_key("callerVerification") && !fcm.contains_key("callerAttest"));
+    }
+
+    #[test]
+    fn push_payloads_carry_the_caller_verification_in_the_apps_shapes() {
+        let raw =
+            verification_invite("X-Aria-Caller-Verification: Passed; attest=a; source=carrier");
+        let extras = IncomingCallExtras::from_invite(&raw);
+        let apns = serde_json::to_value(apns_payload("t", "2000@pbx", None, &extras)).unwrap();
+        assert_eq!(
+            apns["callerVerification"],
+            serde_json::json!({"result": "passed", "attest": "A"})
+        );
+        let fcm = fcm_data("t", "2000@pbx", None, &extras);
+        assert_eq!(fcm["callerVerification"], "passed");
+        assert_eq!(fcm["callerAttest"], "A");
+        // The same INVITE, a second push (retry, another device): same value.
+        let again = IncomingCallExtras::from_invite(&raw);
+        assert_eq!(
+            serde_json::to_value(apns_payload("t2", "2000@pbx", None, &again)).unwrap()
+                ["callerVerification"],
+            apns["callerVerification"]
+        );
+
+        // No attestation: `attest` and `callerAttest` are omitted.
+        let raw = verification_invite("X-Aria-Caller-Verification: none");
+        let extras = IncomingCallExtras::from_invite(&raw);
+        let apns = serde_json::to_value(apns_payload("t", "2000@pbx", None, &extras)).unwrap();
+        assert_eq!(
+            apns["callerVerification"],
+            serde_json::json!({"result": "none"})
+        );
+        let fcm = fcm_data("t", "2000@pbx", None, &extras);
+        assert_eq!(fcm["callerVerification"], "none");
+        assert!(!fcm.contains_key("callerAttest"));
     }
 
     #[test]

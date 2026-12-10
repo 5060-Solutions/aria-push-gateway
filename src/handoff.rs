@@ -1500,6 +1500,7 @@ impl HandoffManager {
             x_aria_hold_return: extras.hold_return_id,
             x_aria_hold_return_name: extras.hold_return_name,
             x_aria_originate: extras.originate,
+            x_aria_caller_verification: extras.caller_verification,
         })
     }
 
@@ -2813,6 +2814,11 @@ pub struct CallOffer {
     /// call: `{"id": <uuid>, "to": <destination>}`. Omitted otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x_aria_originate: Option<message::Originate>,
+    /// The INVITE's `X-Aria-Caller-Verification` for a call from a carrier:
+    /// `{"result": "passed", "attest": "A"}` (`attest` omitted when none).
+    /// Omitted for an internal call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x_aria_caller_verification: Option<message::CallerVerification>,
 }
 
 impl CallStatus {
