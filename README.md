@@ -309,6 +309,28 @@ The PBX sends `"category": "HOLD_WAIT"` on hold-wait alerts (see
 `/v1/notify`); the gateway puts it in `aps.category` on iOS and leaves FCM
 unchanged.
 
+## Deploying
+
+Production is deployed from a workstation; GitHub Actions does not run on merges
+(`publish.yml` is `workflow_dispatch` only). On each node, in order node-1 then node-2:
+
+```bash
+docker buildx build --platform linux/amd64 --load -t aria-push-gateway:<sha> .
+docker tag aria-push-gateway:<sha> ghcr.io/5060-solutions/aria-push-gateway:<sha>
+docker save aria-push-gateway:<sha> ghcr.io/5060-solutions/aria-push-gateway:<sha> \
+  | gzip | ssh root@<node> docker load
+ssh root@<node> '
+  docker tag ghcr.io/5060-solutions/aria-push-gateway:latest ghcr.io/5060-solutions/aria-push-gateway:previous
+  docker tag ghcr.io/5060-solutions/aria-push-gateway:<sha> ghcr.io/5060-solutions/aria-push-gateway:latest
+  cd /opt/aria-pbx && docker compose up -d --no-deps push-gateway'
+```
+
+`/opt/aria-pbx/.env` on each node selects the compose files and profiles; check the running
+container's compose labels before `up -d`. Config is `/opt/aria-gateway/gateway.toml`
+(back it up before editing). Roll back by retagging `:previous` as `:latest` and running
+`up -d` again. Recreating the container discards its logs; save `docker logs` first if you
+need them. Coordinate with whoever deploys the PBX so `sip-proxy` is not restarted mid-check.
+
 ## Docker
 
 Build from the `5060/` parent directory (the gateway depends on the sibling `aria-sip-core` crate):
