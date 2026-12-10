@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
 
-use super::digest::DigestAuth;
+use super::digest::{challenge_is_stale, DigestAuth, MAX_STALE_RETRIES};
 use super::failover::{Action, Event, Machine};
 use super::message;
 use super::resolver::SrvResolver;
@@ -72,6 +72,8 @@ pub struct ProxyRegistration {
     cseq: u32,
     state: ProxyState,
     auth_attempts: u32,
+    /// `stale=true` challenges answered since the last success.
+    stale_retries: u32,
     push_manager: Arc<PushManager>,
     handoff: Arc<HandoffManager>,
     /// Set to `true` to retire the registration: refreshes stop, and the
@@ -200,6 +202,7 @@ impl ProxyRegistration {
             cseq: 0,
             state: ProxyState::Registered,
             auth_attempts: 0,
+            stale_retries: 0,
             push_manager: Arc::new(PushManager::new_noop()),
             handoff,
             stop: tokio::sync::watch::channel(false).0,
@@ -624,6 +627,7 @@ impl SipProxyManager {
             cseq: 0,
             state: ProxyState::Registering,
             auth_attempts: 0,
+            stale_retries: 0,
             push_manager,
             handoff,
             stop: tokio::sync::watch::channel(false).0,
@@ -854,6 +858,7 @@ impl SipProxyManager {
                         let moved = r.server_addr != to;
                         r.server_addr = to;
                         r.auth_attempts = 0;
+                        r.stale_retries = 0;
                         r.state = ProxyState::Registering;
                         (r.device_id.clone(), moved)
                     };
@@ -1365,6 +1370,7 @@ impl SipProxyManager {
             200 => {
                 let mut r = reg.write().await;
                 r.auth_attempts = 0;
+                r.stale_retries = 0;
                 if r.unregistering {
                     // Binding removed: nothing more to refresh.
                     tracing::info!(device = %r.device_id, "Proxy registration removed");
@@ -1391,9 +1397,17 @@ impl SipProxyManager {
             401 | 407 => {
                 let (auth_header, server_addr, socket) = {
                     let mut r = reg.write().await;
-                    r.auth_attempts += 1;
+                    // A stale nonce (RFC 7616 §3.3) does not count against
+                    // the wrong-credentials limit, but is bounded itself.
+                    let exhausted = if challenge_is_stale(text, status) {
+                        r.stale_retries += 1;
+                        r.stale_retries > MAX_STALE_RETRIES
+                    } else {
+                        r.auth_attempts += 1;
+                        r.auth_attempts > 2
+                    };
 
-                    if r.auth_attempts > 2 {
+                    if exhausted {
                         r.state =
                             ProxyState::Error("Authentication failed — check credentials".into());
                         tracing::error!(device = %r.device_id, "Too many auth attempts");
@@ -1634,6 +1648,7 @@ impl SipProxyManager {
             cseq: 0,
             state: ProxyState::Registered,
             auth_attempts: 0,
+            stale_retries: 0,
             push_manager: Arc::new(PushManager::new_noop()),
             handoff: handoff.clone(),
             stop: tokio::sync::watch::channel(false).0,
@@ -2742,6 +2757,308 @@ Content-Length: 0\r\n\r\n";
             message::extract_header(&register, "Supported").as_deref(),
             Some("outbound, path")
         );
+    }
+
+    /// `request` answered with a digest challenge: `status` (401 or 407)
+    /// with `params` appended to the challenge header.
+    fn digest_challenge(request: &str, status: u16, params: &str) -> String {
+        let (reason, header) = if status == 401 {
+            ("Unauthorized", "WWW-Authenticate")
+        } else {
+            ("Proxy Authentication Required", "Proxy-Authenticate")
+        };
+        message::build_simple_response(request, status, reason)
+            .unwrap()
+            .replace(
+                "Content-Length: 0\r\n",
+                &format!(
+                    "{header}: Digest realm=\"pbx.example.com\", nonce=\"n0nce\"{params}\r\nContent-Length: 0\r\n"
+                ),
+            )
+    }
+
+    /// The next message from the gateway that starts with `method`
+    /// (ACKs and the like are skipped).
+    async fn recv_method(sock: &UdpSocket, method: &str) -> (String, SocketAddr) {
+        loop {
+            let (text, from) = recv_from(sock).await;
+            if text.starts_with(method) {
+                return (text, from);
+            }
+        }
+    }
+
+    async fn silence(sock: &UdpSocket) {
+        let mut buf = [0u8; 4096];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), sock.recv(&mut buf))
+                .await
+                .is_err(),
+            "no further request may be sent"
+        );
+    }
+
+    const OPAQUE: &str = ", opaque=\"ab/cd+ef==\"";
+
+    #[tokio::test]
+    async fn register_answers_a_challenge_with_its_opaque_echoed() {
+        for status in [401, 407] {
+            for (params, echoed) in [(OPAQUE, true), ("", false)] {
+                let mgr = SipProxyManager::new();
+                let pbx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                mgr.register_device(
+                    "dev1".into(),
+                    account(&pbx),
+                    Arc::new(PushManager::new_noop()),
+                    Arc::new(HandoffManager::new()),
+                )
+                .await
+                .unwrap();
+                let (first, gw) = recv_method(&pbx, "REGISTER").await;
+                pbx.send_to(digest_challenge(&first, status, params).as_bytes(), gw)
+                    .await
+                    .unwrap();
+                let (second, _) = recv_method(&pbx, "REGISTER").await;
+                // The REGISTER always carries its credentials in
+                // `Authorization`, as before.
+                let creds = message::extract_header(&second, "Authorization").unwrap();
+                assert_eq!(creds.contains("opaque="), echoed, "{status}: {creds}");
+                if echoed {
+                    assert!(creds.contains("opaque=\"ab/cd+ef==\""), "{creds}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn register_retries_a_stale_nonce_without_counting_a_failure() {
+        let mgr = SipProxyManager::new();
+        let pbx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        mgr.register_device(
+            "dev1".into(),
+            account(&pbx),
+            Arc::new(PushManager::new_noop()),
+            Arc::new(HandoffManager::new()),
+        )
+        .await
+        .unwrap();
+        let (mut request, gw) = recv_method(&pbx, "REGISTER").await;
+        pbx.send_to(digest_challenge(&request, 401, "").as_bytes(), gw)
+            .await
+            .unwrap();
+        // Credentials sent; the nonce goes stale twice, then is accepted.
+        for _ in 0..2 {
+            (request, _) = recv_method(&pbx, "REGISTER").await;
+            assert!(message::extract_header(&request, "Authorization").is_some());
+            pbx.send_to(
+                digest_challenge(&request, 401, ", stale=TRUE").as_bytes(),
+                gw,
+            )
+            .await
+            .unwrap();
+        }
+        (request, _) = recv_method(&pbx, "REGISTER").await;
+        assert!(message::extract_header(&request, "Authorization").is_some());
+        // A further plain challenge is still answered once: the stale ones
+        // did not use up the credential attempts.
+        pbx.send_to(digest_challenge(&request, 401, "").as_bytes(), gw)
+            .await
+            .unwrap();
+        (request, _) = recv_method(&pbx, "REGISTER").await;
+        let ok = message::build_simple_response(&request, 200, "OK").unwrap();
+        pbx.send_to(ok.as_bytes(), gw).await.unwrap();
+        silence(&pbx).await;
+        assert_eq!(mgr.get_status("dev1").await.as_deref(), Some("registered"));
+    }
+
+    #[tokio::test]
+    async fn register_gives_up_on_stale_challenges_past_the_bound() {
+        let mgr = SipProxyManager::new();
+        let pbx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        mgr.register_device(
+            "dev1".into(),
+            account(&pbx),
+            Arc::new(PushManager::new_noop()),
+            Arc::new(HandoffManager::new()),
+        )
+        .await
+        .unwrap();
+        let (mut request, gw) = recv_method(&pbx, "REGISTER").await;
+        pbx.send_to(digest_challenge(&request, 401, "").as_bytes(), gw)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            (request, _) = recv_method(&pbx, "REGISTER").await;
+            pbx.send_to(
+                digest_challenge(&request, 401, ", stale=true").as_bytes(),
+                gw,
+            )
+            .await
+            .unwrap();
+        }
+        silence(&pbx).await;
+        assert_eq!(
+            mgr.get_status("dev1").await.as_deref(),
+            Some("error: Authentication failed — check credentials")
+        );
+    }
+
+    #[tokio::test]
+    async fn register_still_fails_on_a_plain_second_challenge() {
+        let mgr = SipProxyManager::new();
+        let pbx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        mgr.register_device(
+            "dev1".into(),
+            account(&pbx),
+            Arc::new(PushManager::new_noop()),
+            Arc::new(HandoffManager::new()),
+        )
+        .await
+        .unwrap();
+        let (mut request, gw) = recv_method(&pbx, "REGISTER").await;
+        // Two answered challenges, as before; the third is a failure.
+        for _ in 0..3 {
+            pbx.send_to(digest_challenge(&request, 401, "").as_bytes(), gw)
+                .await
+                .unwrap();
+            if let Ok((next, _)) =
+                tokio::time::timeout(Duration::from_millis(500), recv_method(&pbx, "REGISTER"))
+                    .await
+            {
+                request = next;
+            }
+        }
+        silence(&pbx).await;
+        assert_eq!(
+            mgr.get_status("dev1").await.as_deref(),
+            Some("error: Authentication failed — check credentials")
+        );
+    }
+
+    /// Place an outgoing call at `pbx` and return its result channel.
+    fn place_call(
+        mgr: SipProxyManager,
+        pbx: &UdpSocket,
+    ) -> tokio::task::JoinHandle<anyhow::Result<(String, String)>> {
+        let account = account(pbx);
+        tokio::spawn(async move {
+            mgr.originate_call(
+                "sip:2000@pbx.example.com",
+                "v=0\r\n",
+                &account,
+                "alice",
+                None,
+                Arc::new(HandoffManager::new()),
+            )
+            .await
+        })
+    }
+
+    #[tokio::test]
+    async fn outgoing_invite_answers_a_challenge_with_its_opaque_echoed() {
+        for status in [401, 407] {
+            for (params, echoed) in [(OPAQUE, true), ("", false)] {
+                let pbx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let call = place_call(SipProxyManager::new(), &pbx);
+                let (first, gw) = recv_method(&pbx, "INVITE").await;
+                pbx.send_to(digest_challenge(&first, status, params).as_bytes(), gw)
+                    .await
+                    .unwrap();
+                let (second, _) = recv_method(&pbx, "INVITE").await;
+                let header = if status == 401 {
+                    "Authorization"
+                } else {
+                    "Proxy-Authorization"
+                };
+                let creds = message::extract_header(&second, header).unwrap();
+                assert_eq!(creds.contains("opaque="), echoed, "{status}: {creds}");
+                if echoed {
+                    assert!(creds.contains("opaque=\"ab/cd+ef==\""), "{creds}");
+                }
+                let busy = message::build_simple_response(&second, 486, "Busy Here").unwrap();
+                pbx.send_to(busy.as_bytes(), gw).await.unwrap();
+                assert!(call.await.unwrap().is_err());
+            }
+        }
+    }
+
+    fn rejected_with(result: anyhow::Result<(String, String)>) -> Option<u16> {
+        match result.unwrap_err().downcast_ref::<OriginateRefusal>() {
+            Some(OriginateRefusal::Rejected(status)) => Some(*status),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn outgoing_invite_retries_a_stale_nonce_without_counting_a_failure() {
+        let pbx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let call = place_call(SipProxyManager::new(), &pbx);
+        let (mut request, gw) = recv_method(&pbx, "INVITE").await;
+        pbx.send_to(digest_challenge(&request, 407, "").as_bytes(), gw)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            (request, _) = recv_method(&pbx, "INVITE").await;
+            assert!(message::extract_header(&request, "Proxy-Authorization").is_some());
+            pbx.send_to(
+                digest_challenge(&request, 407, ", stale=true").as_bytes(),
+                gw,
+            )
+            .await
+            .unwrap();
+        }
+        // The stale answers did not use up the credential attempts: a plain
+        // challenge is still answered once (the second attempt), and the
+        // next one is the refusal.
+        (request, _) = recv_method(&pbx, "INVITE").await;
+        pbx.send_to(digest_challenge(&request, 407, "").as_bytes(), gw)
+            .await
+            .unwrap();
+        (request, _) = recv_method(&pbx, "INVITE").await;
+        assert!(message::extract_header(&request, "Proxy-Authorization").is_some());
+        pbx.send_to(digest_challenge(&request, 407, "").as_bytes(), gw)
+            .await
+            .unwrap();
+        assert_eq!(rejected_with(call.await.unwrap()), Some(407));
+    }
+
+    #[tokio::test]
+    async fn outgoing_invite_gives_up_on_stale_challenges_past_the_bound() {
+        let pbx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let call = place_call(SipProxyManager::new(), &pbx);
+        let (mut request, gw) = recv_method(&pbx, "INVITE").await;
+        pbx.send_to(digest_challenge(&request, 401, "").as_bytes(), gw)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            (request, _) = recv_method(&pbx, "INVITE").await;
+            pbx.send_to(
+                digest_challenge(&request, 401, ", stale=true").as_bytes(),
+                gw,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(rejected_with(call.await.unwrap()), Some(401));
+    }
+
+    #[tokio::test]
+    async fn outgoing_invite_still_fails_on_a_plain_second_challenge() {
+        let pbx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let call = place_call(SipProxyManager::new(), &pbx);
+        let (mut request, gw) = recv_method(&pbx, "INVITE").await;
+        // Two answered challenges, as before; the third is the refusal.
+        for _ in 0..3 {
+            pbx.send_to(digest_challenge(&request, 401, "").as_bytes(), gw)
+                .await
+                .unwrap();
+            if let Ok((next, _)) =
+                tokio::time::timeout(Duration::from_millis(500), recv_method(&pbx, "INVITE")).await
+            {
+                request = next;
+            }
+        }
+        assert_eq!(rejected_with(call.await.unwrap()), Some(401));
     }
 
     #[tokio::test]

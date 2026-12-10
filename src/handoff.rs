@@ -25,7 +25,7 @@ use std::time::Duration;
 use tokio::sync::{oneshot, RwLock};
 
 use crate::push::IncomingCallExtras;
-use crate::sip::digest::DigestAuth;
+use crate::sip::digest::{challenge_is_stale, DigestAuth, MAX_STALE_RETRIES};
 use crate::sip::message;
 use crate::sip::rtp_relay::RtpRelay;
 use crate::sip::transaction::{self, ServerTransactions};
@@ -2296,8 +2296,10 @@ impl HandoffManager {
         tracing::info!(call_id = %call_id, refer_to = %refer_to, consult = ?claim.consult, "Sending REFER to PBX");
 
         // Send the REFER; if the PBX challenges it, resend once with digest
-        // credentials from the registration that carried the call.
+        // credentials from the registration that carried the call (and again
+        // for each stale-nonce challenge, up to a bound).
         let mut credentials: Option<(&'static str, String)> = None;
+        let mut stale_retries = 0;
         // From the first send on, the PBX may act on the REFER.
         claim.mode = ClaimMode::Watch;
         let result = loop {
@@ -2323,7 +2325,16 @@ impl HandoffManager {
             let status = message::parse_status_code(&response).unwrap_or_default();
             match status {
                 200..=299 => break Ok(()),
-                401 | 407 if credentials.is_none() => {
+                401 | 407
+                    if credentials.is_none()
+                        || (stale_retries < MAX_STALE_RETRIES
+                            && challenge_is_stale(&response, status)) =>
+                {
+                    // A stale nonce (RFC 7616 §3.3) is answered again, up to
+                    // a bound; any other second challenge is a refusal.
+                    if challenge_is_stale(&response, status) {
+                        stale_retries += 1;
+                    }
                     let (challenge_header, auth_header) = if status == 401 {
                         ("WWW-Authenticate", "Authorization")
                     } else {
@@ -3686,6 +3697,149 @@ Content-Length: 0\r\n\r\n";
             assert_eq!(task.await.unwrap(), Ok(()), "{status}");
             assert!(mgr.is_call_active("outbound-call-1").await);
         }
+    }
+
+    /// A challenge with `params` appended to the digest header.
+    fn challenge_with(request: &str, status: &str, header: &str, params: &str) -> String {
+        response_to(request, status).replace(
+            "Content-Length: 0\r\n",
+            &format!(
+                "{header}: Digest realm=\"pbx.example.com\", nonce=\"n0nce\"{params}\r\nContent-Length: 0\r\n"
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn refer_credentials_echo_the_challenges_opaque() {
+        for (status, challenge, authorization) in [
+            ("401 Unauthorized", "WWW-Authenticate", "Authorization"),
+            (
+                "407 Proxy Authentication Required",
+                "Proxy-Authenticate",
+                "Proxy-Authorization",
+            ),
+        ] {
+            for (params, echoed) in [(", opaque=\"ab/cd+ef==\"", true), ("", false)] {
+                let Harness { mgr, pbx } = outgoing_call_harness().await;
+                let task = {
+                    let mgr = mgr.clone();
+                    tokio::spawn(async move { mgr.transfer_call("tok", "1002").await })
+                };
+                let first = recv_text(&pbx).await;
+                mgr.handle_refer_response(&challenge_with(&first, status, challenge, params))
+                    .await;
+                let second = recv_text(&pbx).await;
+                let creds = message::extract_header(&second, authorization).unwrap();
+                assert_eq!(creds.contains("opaque="), echoed, "{status}: {creds}");
+                if echoed {
+                    assert!(creds.contains("opaque=\"ab/cd+ef==\""), "{creds}");
+                }
+                mgr.handle_refer_response(&response_to(&second, "202 Accepted"))
+                    .await;
+                assert_eq!(task.await.unwrap(), Ok(()));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_refer_challenges_are_retried_without_counting_as_a_failure() {
+        let Harness { mgr, pbx } = outgoing_call_harness().await;
+        let task = {
+            let mgr = mgr.clone();
+            tokio::spawn(async move { mgr.transfer_call("tok", "1002").await })
+        };
+        let mut request = recv_text(&pbx).await;
+        mgr.handle_refer_response(&challenge_to(
+            &request,
+            "401 Unauthorized",
+            "WWW-Authenticate",
+        ))
+        .await;
+        // Credentials were sent; the nonce then goes stale, twice.
+        for _ in 0..2 {
+            request = recv_text(&pbx).await;
+            assert!(message::extract_header(&request, "Authorization").is_some());
+            mgr.handle_refer_response(&challenge_with(
+                &request,
+                "401 Unauthorized",
+                "WWW-Authenticate",
+                ", stale=true",
+            ))
+            .await;
+        }
+        request = recv_text(&pbx).await;
+        assert!(message::extract_header(&request, "Authorization").is_some());
+        mgr.handle_refer_response(&response_to(&request, "202 Accepted"))
+            .await;
+        assert_eq!(task.await.unwrap(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn stale_refer_challenges_past_the_bound_fail_cleanly() {
+        let Harness { mgr, pbx } = outgoing_call_harness().await;
+        let task = {
+            let mgr = mgr.clone();
+            tokio::spawn(async move { mgr.transfer_call("tok", "1002").await })
+        };
+        let mut request = recv_text(&pbx).await;
+        mgr.handle_refer_response(&challenge_to(
+            &request,
+            "401 Unauthorized",
+            "WWW-Authenticate",
+        ))
+        .await;
+        // Two stale answers are retried; the third is a refusal.
+        for _ in 0..3 {
+            request = recv_text(&pbx).await;
+            mgr.handle_refer_response(&challenge_with(
+                &request,
+                "401 Unauthorized",
+                "WWW-Authenticate",
+                ", stale=true",
+            ))
+            .await;
+        }
+        assert_eq!(task.await.unwrap(), Err(TransferError::Rejected(401)));
+        let mut buf = [0u8; 2048];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), pbx.recv(&mut buf))
+                .await
+                .is_err(),
+            "no further REFER may be sent"
+        );
+        assert!(mgr.is_call_active("outbound-call-1").await);
+    }
+
+    #[tokio::test]
+    async fn a_non_stale_challenge_after_a_stale_one_still_fails() {
+        let Harness { mgr, pbx } = outgoing_call_harness().await;
+        let task = {
+            let mgr = mgr.clone();
+            tokio::spawn(async move { mgr.transfer_call("tok", "1002").await })
+        };
+        let first = recv_text(&pbx).await;
+        mgr.handle_refer_response(&challenge_to(
+            &first,
+            "401 Unauthorized",
+            "WWW-Authenticate",
+        ))
+        .await;
+        let second = recv_text(&pbx).await;
+        mgr.handle_refer_response(&challenge_with(
+            &second,
+            "401 Unauthorized",
+            "WWW-Authenticate",
+            ", stale=true",
+        ))
+        .await;
+        let third = recv_text(&pbx).await;
+        mgr.handle_refer_response(&challenge_to(
+            &third,
+            "401 Unauthorized",
+            "WWW-Authenticate",
+        ))
+        .await;
+        assert_eq!(task.await.unwrap(), Err(TransferError::Rejected(401)));
     }
 
     #[tokio::test]

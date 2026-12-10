@@ -21,7 +21,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
-use super::digest::DigestAuth;
+use super::digest::{challenge_is_stale, DigestAuth, MAX_STALE_RETRIES};
 use super::message;
 use super::proxy::{InviteSlot, OriginateRefusal, SipAccountConfig, SipProxyManager};
 use super::transaction::{T1, T2, TIMEOUT};
@@ -132,6 +132,7 @@ impl OutgoingInvite {
         let mut cseq: u32 = 1;
         let mut invite = self.build_invite(cseq, &message::generate_branch(), None);
         let mut auth_attempts = 0;
+        let mut stale_retries = 0;
         message::warn_if_sdes_in_clear(
             self.socket.transport(),
             &self.call_id,
@@ -356,9 +357,21 @@ impl OutgoingInvite {
                         let _ = self.send(ack).await;
                     }
                     let challenged = matches!(status, 401 | 407);
-                    if challenged && !cancel_wanted && auth_attempts < 2 {
+                    // A stale nonce is answered again for free, up to a
+                    // bound; any other challenge is a credential attempt.
+                    let stale = challenged && challenge_is_stale(text, status);
+                    let may_retry = if stale {
+                        stale_retries < MAX_STALE_RETRIES
+                    } else {
+                        auth_attempts < 2
+                    };
+                    if challenged && !cancel_wanted && may_retry {
                         if let Some(next) = self.authenticated_invite(text, status, cseq + 1) {
-                            auth_attempts += 1;
+                            if stale {
+                                stale_retries += 1;
+                            } else {
+                                auth_attempts += 1;
+                            }
                             cseq += 1;
                             invite = next;
                             let _ = self.send(&invite).await;
