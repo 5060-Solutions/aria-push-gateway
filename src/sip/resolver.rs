@@ -4,13 +4,19 @@
 //! (or walks all three for `auto`, never stepping down from a published TLS
 //! service) to an ordered list of server addresses, with priority/weight-based
 //! ordering and TTL-aware caching. Falls back to A/AAAA record lookup when no
-//! SRV records exist.
+//! SRV records exist. A device registrar that does not exist in DNS at all
+//! can be answered with a configured fallback registrar's servers (see
+//! [`SrvResolver::resolve_registrar`]).
 
 use std::collections::HashMap;
+#[cfg(test)]
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use hickory_resolver::config::{ResolverConfig, ResolverOpts};
+use hickory_resolver::error::{ResolveError, ResolveErrorKind};
+use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::rdata::SRV;
 use hickory_resolver::TokioAsyncResolver;
 use tokio::sync::RwLock;
@@ -129,12 +135,56 @@ pub struct SrvRecord {
     pub target: String,
 }
 
+/// A name that DNS says does not exist or has no records of the kind asked
+/// (NXDOMAIN, or NOERROR with an empty answer). A server failure (SERVFAIL,
+/// REFUSED) or a timeout is not this: it says nothing about the name.
+#[derive(Debug)]
+pub struct NoSuchName {
+    pub name: String,
+    detail: String,
+}
+
+impl std::fmt::Display for NoSuchName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} has no SIP records in DNS: {}",
+            self.name, self.detail
+        )
+    }
+}
+
+impl std::error::Error for NoSuchName {}
+
+/// Whether `e` is a definite "no such records" answer (see [`NoSuchName`]).
+fn is_no_such_name(e: &ResolveError) -> bool {
+    matches!(
+        e.kind(),
+        ResolveErrorKind::NoRecordsFound {
+            response_code: ResponseCode::NXDomain | ResponseCode::NoError,
+            ..
+        }
+    )
+}
+
+/// What an SRV lookup found.
+struct SrvAnswer {
+    records: Vec<SrvRecord>,
+    ttl: Duration,
+    /// No records because the name (or this record type) does not exist,
+    /// not because a server failed.
+    nonexistent: bool,
+}
+
 /// Answers from a table instead of DNS (tests).
 #[cfg(test)]
 #[derive(Debug, Clone, Default)]
 pub struct StaticDns {
     pub srv: HashMap<String, Vec<SrvRecord>>,
     pub hosts: HashMap<String, Vec<IpAddr>>,
+    /// Names whose lookups fail as a server failure would (SERVFAIL for
+    /// SRV, a timeout for A/AAAA).
+    pub failing: HashSet<String>,
 }
 
 enum Backend {
@@ -144,24 +194,25 @@ enum Backend {
 }
 
 impl Backend {
-    /// SRV records and their TTL; no records is `Ok(empty)`.
-    async fn srv(&self, name: &str) -> anyhow::Result<(Vec<SrvRecord>, Duration)> {
+    /// SRV records and their TTL; no records (including a server failure
+    /// answered as such, e.g. SERVFAIL) is an empty answer.
+    async fn srv(&self, name: &str) -> anyhow::Result<SrvAnswer> {
         match self {
             #[cfg(test)]
-            Self::Static(t) => Ok((
-                t.srv.get(name).cloned().unwrap_or_default(),
-                Duration::from_secs(60),
-            )),
+            Self::Static(t) => Ok(SrvAnswer {
+                records: t.srv.get(name).cloned().unwrap_or_default(),
+                ttl: Duration::from_secs(60),
+                nonexistent: !t.failing.contains(name),
+            }),
             Self::Dns(r) => {
                 let lookup = match r.srv_lookup(name).await {
                     Ok(l) => l,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            hickory_resolver::error::ResolveErrorKind::NoRecordsFound { .. }
-                        ) =>
-                    {
-                        return Ok((Vec::new(), Duration::from_secs(30)))
+                    Err(e) if matches!(e.kind(), ResolveErrorKind::NoRecordsFound { .. }) => {
+                        return Ok(SrvAnswer {
+                            records: Vec::new(),
+                            ttl: Duration::from_secs(30),
+                            nonexistent: is_no_such_name(&e),
+                        })
                     }
                     Err(e) => return Err(e.into()),
                 };
@@ -178,22 +229,45 @@ impl Backend {
                         target: r.target().to_string().trim_end_matches('.').to_string(),
                     })
                     .collect();
-                Ok((records, ttl))
+                Ok(SrvAnswer {
+                    records,
+                    ttl,
+                    nonexistent: false,
+                })
             }
         }
     }
 
+    /// A/AAAA of `host`; a name without any is a [`NoSuchName`] error.
     async fn ips(&self, host: &str) -> anyhow::Result<(Vec<IpAddr>, Duration)> {
         match self {
             #[cfg(test)]
-            Self::Static(t) => t
-                .hosts
-                .get(host)
-                .cloned()
-                .map(|ips| (ips, Duration::from_secs(60)))
-                .ok_or_else(|| anyhow::anyhow!("NXDOMAIN {host}")),
+            Self::Static(t) => {
+                anyhow::ensure!(!t.failing.contains(host), "lookup of {host} timed out");
+                t.hosts
+                    .get(host)
+                    .cloned()
+                    .map(|ips| (ips, Duration::from_secs(60)))
+                    .ok_or_else(|| {
+                        NoSuchName {
+                            name: host.to_string(),
+                            detail: "NXDOMAIN".into(),
+                        }
+                        .into()
+                    })
+            }
             Self::Dns(r) => {
-                let ips = r.lookup_ip(host).await?;
+                let ips = match r.lookup_ip(host).await {
+                    Ok(ips) => ips,
+                    Err(e) if is_no_such_name(&e) => {
+                        return Err(NoSuchName {
+                            name: host.to_string(),
+                            detail: e.to_string(),
+                        }
+                        .into())
+                    }
+                    Err(e) => return Err(e.into()),
+                };
                 let ttl = ips.valid_until().saturating_duration_since(Instant::now());
                 Ok((ips.iter().collect(), ttl))
             }
@@ -286,6 +360,17 @@ impl AddressOverrides {
     }
 }
 
+/// The outcome of walking the SRV names.
+enum Srv {
+    Found(Resolution),
+    /// None of the names has usable records. `nonexistent`: every lookup
+    /// said the name has no records at all (no server failure, no records
+    /// whose targets were missing).
+    NotPublished {
+        nonexistent: bool,
+    },
+}
+
 /// Cached SRV resolution result.
 struct CachedResolution {
     resolution: Resolution,
@@ -297,6 +382,22 @@ pub struct SrvResolver {
     backend: Backend,
     cache: RwLock<HashMap<(String, Wanted), CachedResolution>>,
     overrides: AddressOverrides,
+    /// Resolved in place of a device registrar that does not exist in DNS
+    /// (see [`Self::resolve_registrar`]).
+    fallback_registrar: Option<String>,
+}
+
+/// Where a device's registrar is reached: see
+/// [`SrvResolver::resolve_registrar`].
+#[derive(Debug, Clone)]
+pub struct RegistrarTarget {
+    /// The name that was resolved: the device's registrar, or the fallback.
+    /// TLS certificates are checked relative to it (see
+    /// [`super::transport::tls_server_name`]), and re-resolution asks it.
+    pub host: String,
+    /// `host` is the configured fallback, not the device's registrar.
+    pub fell_back: bool,
+    pub resolution: Resolution,
 }
 
 impl SrvResolver {
@@ -308,6 +409,7 @@ impl SrvResolver {
             backend: Backend::Dns(Box::new(resolver)),
             cache: RwLock::new(HashMap::new()),
             overrides: AddressOverrides::default(),
+            fallback_registrar: None,
         })
     }
 
@@ -318,7 +420,24 @@ impl SrvResolver {
             backend: Backend::Static(table),
             cache: RwLock::new(HashMap::new()),
             overrides: AddressOverrides::default(),
+            fallback_registrar: None,
         }
+    }
+
+    /// The table a static resolver answers from (tests).
+    #[cfg(test)]
+    pub fn static_dns(&mut self) -> &mut StaticDns {
+        match &mut self.backend {
+            Backend::Static(t) => t,
+            Backend::Dns(_) => panic!("not a static resolver"),
+        }
+    }
+
+    /// See [`Self::set_fallback_registrar`].
+    #[cfg(test)]
+    pub fn with_fallback_registrar(mut self, fallback: Option<String>) -> Self {
+        self.set_fallback_registrar(fallback);
+        self
     }
 
     /// Send to other addresses than DNS gives (see [`AddressOverrides`]).
@@ -331,6 +450,12 @@ impl SrvResolver {
     /// [`Self::with_overrides`] on a resolver already in place.
     pub fn set_overrides(&mut self, overrides: AddressOverrides) {
         self.overrides = overrides;
+    }
+
+    /// Resolve this registrar (e.g. `sip.example.com`) when a device's own
+    /// does not exist in DNS. `None` turns the fallback off.
+    pub fn set_fallback_registrar(&mut self, fallback: Option<String>) {
+        self.fallback_registrar = fallback;
     }
 
     /// Whether `ip` is an address an override sends to: trusted as a sender
@@ -347,6 +472,9 @@ impl SrvResolver {
     /// TLS is never given up for a cleartext transport: `tls` only asks
     /// `_sips._tcp`, and `auto` stops at `_sips._tcp` once the domain
     /// publishes it, even if none of its targets resolve (an error).
+    /// (Tests; the gateway resolves registrars with
+    /// [`Self::resolve_registrar`].)
+    #[cfg(test)]
     pub async fn resolve(
         &self,
         domain: &str,
@@ -355,6 +483,47 @@ impl SrvResolver {
     ) -> anyhow::Result<Resolution> {
         self.resolve_wanted(domain, port, Wanted::parse(transport))
             .await
+    }
+
+    /// Resolve a device's registrar, or the configured fallback registrar
+    /// in its place when DNS says the registrar has no SIP records at all:
+    /// no SRV for `wanted` and no A/AAAA (NXDOMAIN or empty answers).
+    ///
+    /// Anything else is returned as it is: a registrar that resolves, a
+    /// transient failure (timeout, SERVFAIL), or a registrar that publishes
+    /// SRV records whose targets do not resolve. Without a fallback this is
+    /// [`Self::resolve_wanted`].
+    pub async fn resolve_registrar(
+        &self,
+        registrar: &str,
+        port: u16,
+        wanted: Wanted,
+    ) -> anyhow::Result<RegistrarTarget> {
+        let err = match self.resolve_wanted(registrar, port, wanted).await {
+            Ok(resolution) => {
+                return Ok(RegistrarTarget {
+                    host: registrar.to_string(),
+                    fell_back: false,
+                    resolution,
+                })
+            }
+            Err(e) => e,
+        };
+        let fallback = match &self.fallback_registrar {
+            Some(f) if err.is::<NoSuchName>() && !f.eq_ignore_ascii_case(registrar) => f,
+            _ => return Err(err),
+        };
+        let resolution = self
+            .resolve_wanted(fallback, port, wanted)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!("{err}; fallback registrar {fallback} did not resolve either: {e}")
+            })?;
+        Ok(RegistrarTarget {
+            host: fallback.clone(),
+            fell_back: true,
+            resolution,
+        })
     }
 
     /// [`Self::resolve`] for a parsed transport.
@@ -398,10 +567,15 @@ impl SrvResolver {
         }
 
         let mut resolution = match self.resolve_srv(domain, wanted).await? {
-            Some(r) => r,
-            None => {
-                self.resolve_a_record(domain, port, wanted.fallback())
-                    .await?
+            Srv::Found(r) => r,
+            Srv::NotPublished { nonexistent } => {
+                match self.resolve_a_record(domain, port, wanted.fallback()).await {
+                    Ok(r) => r,
+                    // Only a name whose SRV lookups said "no such records"
+                    // too is unknown; after a failed SRV lookup it may not be.
+                    Err(e) if !nonexistent && e.is::<NoSuchName>() => anyhow::bail!("{e}"),
+                    Err(e) => return Err(e),
+                }
             }
         };
         self.overrides.apply(&mut resolution);
@@ -415,17 +589,19 @@ impl SrvResolver {
         Ok(resolution)
     }
 
-    /// Walk the SRV names for `wanted`. `None` when the domain publishes
-    /// none of them (fall back to A/AAAA).
-    async fn resolve_srv(
-        &self,
-        domain: &str,
-        wanted: Wanted,
-    ) -> anyhow::Result<Option<Resolution>> {
+    /// Walk the SRV names for `wanted`. [`Srv::NotPublished`] when the domain
+    /// publishes none of them (fall back to A/AAAA).
+    async fn resolve_srv(&self, domain: &str, wanted: Wanted) -> anyhow::Result<Srv> {
+        let mut nonexistent = true;
         for (name, transport) in wanted.srv_names(domain) {
-            let (mut records, srv_ttl) = match self.backend.srv(&name).await {
+            let SrvAnswer {
+                mut records,
+                ttl: srv_ttl,
+                nonexistent: none_here,
+            } = match self.backend.srv(&name).await {
                 Ok(r) => r,
                 Err(e) => {
+                    nonexistent = false;
                     tracing::debug!(srv = %name, "SRV lookup failed: {e}");
                     if transport == Transport::Tls && wanted == Wanted::Auto {
                         // Not knowing whether TLS is published is no reason
@@ -435,6 +611,8 @@ impl SrvResolver {
                     continue;
                 }
             };
+            // Records (even a "." target) mean the name exists.
+            nonexistent &= none_here && records.is_empty();
             // A target of "." means the service is decidedly not available.
             records.retain(|r| !r.target.is_empty() && r.target != ".");
             if records.is_empty() {
@@ -473,13 +651,13 @@ impl SrvResolver {
             // cache does not send every user to the same target.
             servers.sort_by_key(|s| s.priority);
             tracing::info!(domain = %domain, srv = %name, count = servers.len(), "SRV resolution successful");
-            return Ok(Some(Resolution {
+            return Ok(Srv::Found(Resolution {
                 servers,
                 ttl,
                 transport,
             }));
         }
-        Ok(None)
+        Ok(Srv::NotPublished { nonexistent })
     }
 
     /// Fallback: resolve domain as A/AAAA record with the given port.
@@ -500,7 +678,11 @@ impl SrvResolver {
             })
             .collect();
         if servers.is_empty() {
-            anyhow::bail!("No A/AAAA records found for {}", domain);
+            return Err(NoSuchName {
+                name: domain.to_string(),
+                detail: "no A/AAAA records".into(),
+            }
+            .into());
         }
         tracing::info!(domain = %domain, count = servers.len(), "A record fallback resolution");
         Ok(Resolution {
@@ -804,5 +986,139 @@ mod tests {
         assert!(o.is_override_target("10.8.0.2".parse().unwrap()));
         assert!(!o.is_override_target("203.0.113.2".parse().unwrap()));
         assert!(!o.is_override_target("10.8.0.3".parse().unwrap()));
+    }
+
+    /// The production layout: only `sip.example.com` publishes SIP, the
+    /// tenant domains publish nothing at all.
+    fn cluster_with_fallback(fallback: Option<&str>) -> SrvResolver {
+        let r = table(
+            &[(
+                "_sips._tcp.sip.example.com",
+                &[
+                    (10, 5061, "node1.sip.example.com"),
+                    (20, 5061, "node2.sip.example.com"),
+                ],
+            )],
+            &[
+                ("node1.sip.example.com", "203.0.113.1"),
+                ("node2.sip.example.com", "203.0.113.2"),
+                ("own.example.com", "203.0.113.7"),
+            ],
+        );
+        r.with_fallback_registrar(fallback.map(str::to_string))
+    }
+
+    #[tokio::test]
+    async fn an_unknown_registrar_resolves_the_fallback_instead() {
+        let r = cluster_with_fallback(Some("sip.example.com"));
+        let got = r
+            .resolve_registrar("tenant.example.com", 5061, Wanted::parse("tls"))
+            .await
+            .unwrap();
+        assert_eq!(got.host, "sip.example.com");
+        assert!(got.fell_back);
+        assert_eq!(got.resolution.transport, Transport::Tls);
+        assert_eq!(
+            addrs(&got.resolution.servers),
+            ["203.0.113.1:5061", "203.0.113.2:5061"]
+        );
+        // The SRV targets stay, for the certificate check.
+        assert_eq!(got.resolution.servers[0].host, "node1.sip.example.com");
+    }
+
+    #[tokio::test]
+    async fn the_fallback_goes_through_the_address_overrides() {
+        let r = cluster_with_fallback(Some("sip.example.com")).with_overrides(overrides(&[
+            ("node1.sip.example.com", "10.8.0.1"),
+            ("node2.sip.example.com", "10.8.0.2"),
+        ]));
+        let got = r
+            .resolve_registrar("tenant.example.com", 5061, Wanted::parse("tls"))
+            .await
+            .unwrap();
+        assert_eq!(
+            addrs(&got.resolution.servers),
+            ["10.8.0.1:5061", "10.8.0.2:5061"]
+        );
+        assert_eq!(got.resolution.servers[1].host, "node2.sip.example.com");
+    }
+
+    #[tokio::test]
+    async fn a_registrar_that_resolves_is_used_even_with_a_fallback() {
+        let r = cluster_with_fallback(Some("sip.example.com"));
+        let got = r
+            .resolve_registrar("own.example.com", 5061, Wanted::parse("tls"))
+            .await
+            .unwrap();
+        assert_eq!(got.host, "own.example.com");
+        assert!(!got.fell_back);
+        assert_eq!(addrs(&got.resolution.servers), ["203.0.113.7:5061"]);
+    }
+
+    #[tokio::test]
+    async fn without_a_fallback_an_unknown_registrar_is_an_error_as_before() {
+        let r = cluster_with_fallback(None);
+        let err = r
+            .resolve_registrar("tenant.example.com", 5061, Wanted::parse("tls"))
+            .await
+            .unwrap_err();
+        assert!(err.is::<NoSuchName>(), "{err:#}");
+        assert!(r.resolve("tenant.example.com", 5061, "tls").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_transient_failure_is_not_answered_with_the_fallback() {
+        // The A/AAAA lookup fails (a timeout, say).
+        let mut r = cluster_with_fallback(Some("sip.example.com"));
+        r.static_dns().failing.insert("tenant.example.com".into());
+        let err = r
+            .resolve_registrar("tenant.example.com", 5061, Wanted::parse("tls"))
+            .await
+            .unwrap_err();
+        assert!(!err.is::<NoSuchName>(), "{err:#}");
+
+        // The SRV lookup fails (SERVFAIL) and the name has no A/AAAA: still
+        // not known not to exist.
+        let mut r = cluster_with_fallback(Some("sip.example.com"));
+        r.static_dns()
+            .failing
+            .insert("_sips._tcp.tenant.example.com".into());
+        let err = r
+            .resolve_registrar("tenant.example.com", 5061, Wanted::parse("tls"))
+            .await
+            .unwrap_err();
+        assert!(!err.is::<NoSuchName>(), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn published_srv_whose_targets_are_gone_is_not_an_unknown_name() {
+        let mut r = cluster_with_fallback(Some("sip.example.com"));
+        r.static_dns().srv.insert(
+            "_sip._udp.tenant.example.com".into(),
+            vec![SrvRecord {
+                priority: 10,
+                weight: 50,
+                port: 5060,
+                target: "gone.example.com".into(),
+            }],
+        );
+        let err = r
+            .resolve_registrar("tenant.example.com", 5060, Wanted::parse("udp"))
+            .await
+            .unwrap_err();
+        assert!(!err.is::<NoSuchName>(), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn a_name_with_an_empty_address_answer_falls_back_too() {
+        let mut r = cluster_with_fallback(Some("sip.example.com"));
+        r.static_dns()
+            .hosts
+            .insert("tenant.example.com".into(), Vec::new());
+        let got = r
+            .resolve_registrar("tenant.example.com", 5061, Wanted::parse("tls"))
+            .await
+            .unwrap();
+        assert_eq!(got.host, "sip.example.com");
     }
 }

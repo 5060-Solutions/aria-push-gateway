@@ -86,9 +86,17 @@ async fn main() -> anyhow::Result<()> {
     if !address_overrides.is_empty() {
         tracing::info!(?address_overrides, "SIP address overrides");
     }
+    let fallback_registrar = config
+        .sip
+        .resolve_fallback_registrar()
+        .map_err(|e| anyhow::anyhow!("refusing to start: {e}"))?;
+    if let Some(fallback) = &fallback_registrar {
+        tracing::info!(%fallback, "Fallback SIP registrar for registrars unknown to DNS");
+    }
     let sip_proxy = Arc::new(
         sip::SipProxyManager::new()
             .with_address_overrides(address_overrides)
+            .with_fallback_registrar(fallback_registrar)
             .with_trusted_sources(trusted_sources)
             .with_local_targets(
                 std::env::var("SIP_ALLOW_LOCAL_TARGETS")

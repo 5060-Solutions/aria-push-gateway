@@ -24,6 +24,14 @@ pub struct SipConfig {
     /// failover are kept. The addresses mapped to are trusted as senders.
     #[serde(default)]
     pub address_overrides: std::collections::BTreeMap<String, String>,
+    /// Where to register a device whose own registrar has no SIP records in
+    /// DNS at all (no SRV, no A/AAAA: NXDOMAIN or empty answers), e.g.
+    /// `"sip.example.com"`. Only the network target changes: the SIP
+    /// messages keep the device's registrar and domain, and TLS is checked
+    /// against the fallback's SRV targets. Transient DNS failures do not
+    /// fall back. Unset: such devices fail to register, as before.
+    #[serde(default)]
+    pub fallback_registrar: Option<String>,
 }
 
 impl SipConfig {
@@ -38,6 +46,24 @@ impl SipConfig {
                 .map(|(k, v)| (k.as_str(), v.as_str())),
         )
         .map_err(|e| anyhow::anyhow!("[sip.address_overrides]: {e}"))
+    }
+
+    /// `[sip] fallback_registrar`, normalised (trimmed, lower case, no
+    /// trailing dot); blank is unset. Anything but a host name is an error
+    /// (refuse to start).
+    pub fn resolve_fallback_registrar(&self) -> anyhow::Result<Option<String>> {
+        let Some(raw) = self.fallback_registrar.as_deref() else {
+            return Ok(None);
+        };
+        let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            crate::sip::validate::is_valid_host(&host),
+            "[sip] fallback_registrar {raw:?} is not a host name"
+        );
+        Ok(Some(host))
     }
 
     /// The allowlist: `TRUSTED_SIP_SOURCES` if set and non-blank, else the
@@ -331,6 +357,45 @@ mod tests {
             ..SipConfig::default()
         };
         assert!(bad.resolve_address_overrides().is_err());
+    }
+
+    #[test]
+    fn fallback_registrar_comes_from_the_sip_table() {
+        #[derive(Deserialize)]
+        struct Doc {
+            sip: SipConfig,
+        }
+        let cfg: Doc = toml::from_str(
+            r#"
+            [sip]
+            fallback_registrar = " SIP.Example.com. "
+
+            [sip.address_overrides]
+            "node1.sip.example.com" = "10.8.0.1"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.sip.resolve_fallback_registrar().unwrap().as_deref(),
+            Some("sip.example.com")
+        );
+        assert_eq!(cfg.sip.address_overrides.len(), 1);
+        assert_eq!(
+            SipConfig::default().resolve_fallback_registrar().unwrap(),
+            None
+        );
+        let blank = SipConfig {
+            fallback_registrar: Some("  ".into()),
+            ..SipConfig::default()
+        };
+        assert_eq!(blank.resolve_fallback_registrar().unwrap(), None);
+        for bad in ["sip.example.com:5061", "sips:sip.example.com", "a b"] {
+            let cfg = SipConfig {
+                fallback_registrar: Some(bad.into()),
+                ..SipConfig::default()
+            };
+            assert!(cfg.resolve_fallback_registrar().is_err(), "{bad}");
+        }
     }
 
     #[test]

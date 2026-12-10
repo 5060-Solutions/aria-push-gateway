@@ -56,6 +56,11 @@ impl SipAccountConfig {
 pub struct ProxyRegistration {
     pub(crate) device_id: String,
     config: SipAccountConfig,
+    /// The name the registrar was resolved from: the device's registrar, or
+    /// the configured fallback registrar when that has no records in DNS.
+    /// Re-resolution and TLS certificate names use it; the SIP messages keep
+    /// the device's registrar and domain.
+    registrar_host: String,
     pub(crate) socket: Arc<crate::sip::transport::SipSocket>,
     server_addr: SocketAddr,
     /// Sources accepted on this registration: the IPs the registrar
@@ -113,7 +118,7 @@ impl ProxyRegistration {
 
     /// The name the certificate of `target` is checked against.
     fn tls_name_for(&self, target: SocketAddr) -> String {
-        let domain = self.config.effective_registrar();
+        let domain = self.registrar_host.as_str();
         let host = self
             .failover
             .as_ref()
@@ -173,6 +178,7 @@ impl ProxyRegistration {
         let local_addr = socket.local_addr().expect("bound socket");
         Self {
             device_id: "test-device".into(),
+            registrar_host: domain.into(),
             config: SipAccountConfig {
                 username: "1001".into(),
                 password: "secret".into(),
@@ -320,6 +326,9 @@ pub struct SipProxyManager {
     /// Certificate checking for TLS to the PBX; `None` if the roots could
     /// not be loaded, and then TLS registrations fail rather than downgrade.
     tls: Option<TlsClient>,
+    /// Devices already warned about registering through the fallback
+    /// registrar (warned once each, not on every re-registration).
+    fallback_warned: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Test knobs: failover timers divided by this, and flow keep-alive
     /// (interval, pong timeout) overrides.
     #[cfg(test)]
@@ -366,6 +375,7 @@ impl SipProxyManager {
             tls: TlsClient::from_env()
                 .inspect_err(|e| tracing::error!("SIP TLS client unavailable: {e}"))
                 .ok(),
+            fallback_warned: Default::default(),
             #[cfg(test)]
             test_timing: TestTiming::default(),
         }
@@ -437,6 +447,17 @@ impl SipProxyManager {
         self
     }
 
+    /// Reach devices whose registrar has no records in DNS through this
+    /// registrar instead (see
+    /// [`super::resolver::SrvResolver::resolve_registrar`]). Call while
+    /// building the manager, like [`Self::with_address_overrides`].
+    pub fn with_fallback_registrar(mut self, fallback: Option<String>) -> Self {
+        let resolver = Arc::get_mut(&mut self.resolver)
+            .expect("the resolver is not shared while the manager is being built");
+        resolver.set_fallback_registrar(fallback);
+        self
+    }
+
     /// Also accept SIP from these IPs/CIDRs on every socket.
     pub fn with_trusted_sources(mut self, trusted: TrustedSources) -> Self {
         self.trusted = Arc::new(trusted);
@@ -499,6 +520,20 @@ impl SipProxyManager {
         })
     }
 
+    /// Warn, once per device, that it registers through the fallback.
+    fn warn_fallback(&self, device_id: &str, registrar: &str, fallback: &str) {
+        let first = self
+            .fallback_warned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(device_id.to_string());
+        if first {
+            tracing::warn!(device = %device_id, %registrar, %fallback, "Device registrar has no SIP records in DNS; registering through the fallback registrar");
+        } else {
+            tracing::debug!(device = %device_id, %registrar, %fallback, "Registering through the fallback registrar");
+        }
+    }
+
     /// Start maintaining a SIP registration for a device.
     pub async fn register_device(
         &self,
@@ -515,12 +550,22 @@ impl SipProxyManager {
             "Starting proxy registration"
         );
 
-        // Resolve server address via SRV lookup (with A record fallback)
+        // Resolve server address via SRV lookup (with A record fallback, and
+        // the fallback registrar for a registrar unknown to DNS).
         let registrar = config.effective_registrar().to_string();
-        let resolved = self
+        let target = self
             .resolver
-            .resolve(&registrar, config.port, &config.transport)
+            .resolve_registrar(
+                &registrar,
+                config.port,
+                super::resolver::Wanted::parse(&config.transport),
+            )
             .await?;
+        if target.fell_back {
+            self.warn_fallback(&device_id, &registrar, &target.host);
+        }
+        let registrar_host = target.host;
+        let resolved = target.resolution;
         anyhow::ensure!(
             !resolved.servers.is_empty(),
             "Failed to resolve {registrar}"
@@ -562,6 +607,7 @@ impl SipProxyManager {
         let reg = Arc::new(RwLock::new(ProxyRegistration {
             device_id: device_id.clone(),
             config,
+            registrar_host,
             socket: socket.clone(),
             server_addr,
             peers: SourcePolicy::new(
@@ -896,7 +942,9 @@ impl SipProxyManager {
                         (
                             r.resolver.clone(),
                             r.lookups.clone(),
-                            r.config.effective_registrar().to_string(),
+                            // The name the registration resolved at the start
+                            // (the fallback's, if it fell back).
+                            r.registrar_host.clone(),
                             r.config.port,
                             r.transport,
                         )
@@ -1476,10 +1524,19 @@ impl SipProxyManager {
             .filter(|r| !r.is_empty())
             .unwrap_or(&account.domain)
             .to_string();
-        let resolved = self
+        let target = self
             .resolver
-            .resolve(&registrar, account.port, &account.transport)
+            .resolve_registrar(
+                &registrar,
+                account.port,
+                super::resolver::Wanted::parse(&account.transport),
+            )
             .await?;
+        if target.fell_back {
+            tracing::info!(%registrar, fallback = %target.host, "Outgoing call through the fallback registrar");
+        }
+        let registrar_host = target.host;
+        let resolved = target.resolution;
         anyhow::ensure!(!resolved.servers.is_empty(), "Cannot resolve {registrar}");
         let socket = self.new_socket(resolved.transport).await?;
         let (server_addr, local_addr) = match socket.flow() {
@@ -1487,7 +1544,7 @@ impl SipProxyManager {
                 // The first target that takes a connection (in SRV order).
                 let mut connected = None;
                 for server in &resolved.servers {
-                    let name = super::transport::tls_server_name(&registrar, &server.host);
+                    let name = super::transport::tls_server_name(&registrar_host, &server.host);
                     if flow.ensure(server.addr, &name).await.is_ok() {
                         connected = flow.local_addr().map(|l| (server.addr, l));
                         break;
@@ -1565,6 +1622,9 @@ impl SipProxyManager {
         let proxy_reg = Arc::new(RwLock::new(ProxyRegistration {
             device_id: format!("outgoing-{}", &call_token[..8]),
             config: account.clone(),
+            // Only used to reconnect a registration's flow, which a call's
+            // stand-in (no failover) never does.
+            registrar_host: account.effective_registrar().to_string(),
             socket: socket.clone(),
             server_addr,
             peers: sources.clone(),
