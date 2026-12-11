@@ -309,6 +309,30 @@ pub fn is_valid_client_ref(client_ref: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+/// Whether `pull` (the call id of a call to pull to this device) is 1-128
+/// characters of `[A-Za-z0-9_.:-]`.
+pub fn is_valid_pull(pull: &str) -> bool {
+    (1..=128).contains(&pull.len())
+        && pull
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
+/// Header on an outgoing INVITE that asks the PBX to pull the named call to
+/// the calling device.
+pub const PULL_HEADER: &str = "X-Aria-Pull";
+
+/// Optional parts of an outgoing call.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OriginateOptions<'a> {
+    /// The app's handle for cancelling the ringing call
+    /// ([`SipProxyManager::cancel_outgoing_call`]).
+    pub client_ref: Option<&'a str>,
+    /// The call to pull to this device: sent as [`PULL_HEADER`]. Must pass
+    /// [`is_valid_pull`].
+    pub pull: Option<&'a str>,
+}
+
 /// Manages all proxy registrations.
 pub struct SipProxyManager {
     registrations: RwLock<HashMap<String, Arc<RwLock<ProxyRegistration>>>>,
@@ -1513,16 +1537,19 @@ impl SipProxyManager {
     ///
     /// With a `client_ref`, the pending INVITE can also be cancelled through
     /// [`Self::cancel_outgoing_call`]; the call then fails with
-    /// [`OriginateRefusal::Cancelled`].
+    /// [`OriginateRefusal::Cancelled`]. With a `pull`, the INVITE carries
+    /// [`PULL_HEADER`] so the PBX moves that call to this device.
     pub async fn originate_call(
         &self,
         destination_uri: &str,
         sdp_offer: &str,
         account: &SipAccountConfig,
         owner_user_id: &str,
-        client_ref: Option<&str>,
+        options: OriginateOptions<'_>,
         handoff: Arc<HandoffManager>,
     ) -> anyhow::Result<(String, String)> {
+        let OriginateOptions { client_ref, pull } = options;
+        anyhow::ensure!(pull.is_none_or(is_valid_pull), "invalid pull call id");
         // Track the INVITE under its client_ref first, so a cancel works from
         // the moment the request is accepted. The slot is removed on every
         // outcome when it drops.
@@ -1593,6 +1620,7 @@ impl SipProxyManager {
             call_id: message::generate_call_id(),
             from_tag: message::generate_tag(),
             sdp_offer: sdp_offer.to_string(),
+            pull: pull.map(str::to_string),
             owner_user_id: owner_user_id.to_string(),
             handoff,
             ring_timeout: self.ring_timeout,
@@ -2947,7 +2975,7 @@ Content-Length: 0\r\n\r\n";
                 "v=0\r\n",
                 &account,
                 "alice",
-                None,
+                OriginateOptions::default(),
                 Arc::new(HandoffManager::new()),
             )
             .await

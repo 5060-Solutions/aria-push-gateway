@@ -17,7 +17,7 @@ use crate::handoff::{
     self, AcceptError, CallOwner, HandoffManager, MediaUpdateError, TransferError,
 };
 use crate::push::PushManager;
-use crate::sip::proxy::{is_valid_client_ref, OriginateRefusal};
+use crate::sip::proxy::{is_valid_client_ref, is_valid_pull, OriginateOptions, OriginateRefusal};
 use crate::sip::{validate, SipProxyManager};
 
 #[derive(Clone)]
@@ -715,6 +715,10 @@ struct MakeCallRequest {
     /// cancelling the call while it rings via `POST /v1/calls/cancel`.
     #[serde(default)]
     client_ref: Option<String>,
+    /// Optional call id (1-128 of `[A-Za-z0-9_.:-]`) of the user's call to
+    /// pull to this device: sent to the PBX as `X-Aria-Pull: <id>`.
+    #[serde(default)]
+    pull: Option<String>,
 }
 
 /// An error status, optionally with a `{"error": "<code>"}` body, plus
@@ -792,7 +796,9 @@ struct MakeCallResponse {
 /// mobile app can set up RTP directly with the remote party).
 ///
 /// The SIP account must belong to an active device the caller owns;
-/// otherwise 404. With a `client_ref` the ringing call can be cancelled,
+/// otherwise 404. A `pull` (400 `{"error":"invalid_pull"}` when malformed)
+/// is passed to the PBX as `X-Aria-Pull`, asking it to move that call to
+/// this device. With a `client_ref` the ringing call can be cancelled,
 /// in which case this answers 409 `{"error":"cancelled"}`. A final non-2xx
 /// from the PBX is 502 `{"error":"media_not_acceptable","sip_status":488}`
 /// for 488/606 and `{"error":"call_failed","sip_status":<code>}` otherwise;
@@ -812,6 +818,9 @@ async fn make_call(
             StatusCode::BAD_REQUEST,
             "invalid_client_ref",
         ));
+    }
+    if req.pull.as_deref().is_some_and(|p| !is_valid_pull(p)) {
+        return Err(ApiError::coded(StatusCode::BAD_REQUEST, "invalid_pull"));
     }
 
     let device = state
@@ -838,7 +847,10 @@ async fn make_call(
             &req.sdp_offer,
             &device.sip_config(),
             &auth.user_id,
-            req.client_ref.as_deref(),
+            OriginateOptions {
+                client_ref: req.client_ref.as_deref(),
+                pull: req.pull.as_deref(),
+            },
             state.handoff.clone(),
         )
         .await
@@ -1047,14 +1059,24 @@ struct UpdateMediaRequest {
 #[derive(Serialize)]
 struct UpdateMediaResponse {
     sdp_answer: String,
+    /// `true` when a newer update of the call arrived while this one waited
+    /// and was sent instead: `sdp_answer` answers that newer offer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    superseded: bool,
 }
 
 /// Move an answered call's media: the gateway re-INVITEs the PBX with the
 /// phone's new SDP and returns the PBX's answer.
 ///
-/// 200 with the answer; 400 for an unusable SDP; 404 for an unknown call;
-/// 409 while another media update of the call is in progress; 502 when the
-/// PBX refuses (the call stays up on its previous media), with
+/// An update that arrives while another of the same call is in flight waits
+/// for it and is sent next; a newer one arriving meanwhile supersedes it,
+/// and the superseded request gets the newer one's outcome with
+/// `"superseded": true`. Updates are never refused for being concurrent.
+///
+/// 200 `{"sdp_answer": ...}` with the answer; 400 for an unusable SDP; 404
+/// for an unknown call (or one that ended before the update ran); 409 for
+/// a call whose media the gateway relays itself; 502 when the PBX refuses
+/// (the call stays up on its previous media), with
 /// `{"error":"media_not_acceptable"|"media_update_rejected","sip_status":N}`;
 /// 504 when the PBX does not answer.
 async fn update_media(
@@ -1065,7 +1087,7 @@ async fn update_media(
 ) -> Result<Json<UpdateMediaResponse>, ApiError> {
     require_call_owner(&state, &auth, &token).await?;
     let Json(req) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
-    let sdp_answer = state
+    let update = state
         .handoff
         .update_media(&token, &req.sdp)
         .await
@@ -1082,7 +1104,10 @@ async fn update_media(
                 MediaUpdateError::Timeout => StatusCode::GATEWAY_TIMEOUT.into(),
             }
         })?;
-    Ok(Json(UpdateMediaResponse { sdp_answer }))
+    Ok(Json(UpdateMediaResponse {
+        sdp_answer: update.sdp_answer,
+        superseded: update.superseded,
+    }))
 }
 
 #[cfg(test)]
@@ -2378,6 +2403,19 @@ Content-Length: 0\r\n\r\n";
         assert_eq!(json["sdp_answer"], answer);
     }
 
+    #[test]
+    fn a_media_answer_says_superseded_only_when_it_was() {
+        let json = |superseded| {
+            serde_json::to_string(&UpdateMediaResponse {
+                sdp_answer: "v=0\r\n".into(),
+                superseded,
+            })
+            .unwrap()
+        };
+        assert_eq!(json(false), r#"{"sdp_answer":"v=0\r\n"}"#);
+        assert_eq!(json(true), r#"{"sdp_answer":"v=0\r\n","superseded":true}"#);
+    }
+
     // ── Outgoing calls ──────────────────────────────────────────────────────
 
     /// A device for SIP account `1001@pbx.example.com` whose registrar is
@@ -3188,6 +3226,57 @@ Content-Length: 0\r\n\r\n";
                 .await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{dest:?}");
             assert_eq!(body, r#"{"error":"invalid_destination"}"#);
+        }
+        quiet_for(&pbx, 200).await;
+    }
+
+    #[tokio::test]
+    async fn a_pull_is_sent_to_the_pbx_as_x_aria_pull() {
+        let app = test_app(Some(ISSUER_KEY)).await;
+        let (_pbx, _gw, invite, http) = place_call(
+            &app,
+            serde_json::json!({ "destination_uri": "*11", "pull": "call-42.a:b_C" }),
+        )
+        .await;
+        assert_eq!(h(&invite, "X-Aria-Pull"), "call-42.a:b_C", "{invite}");
+        http.abort();
+
+        // Without one, no header.
+        let app = test_app(Some(ISSUER_KEY)).await;
+        let (_pbx, _gw, invite, http) = place_call(&app, serde_json::json!({})).await;
+        assert!(!invite.contains("X-Aria-Pull"), "{invite}");
+        http.abort();
+    }
+
+    #[tokio::test]
+    async fn an_invalid_pull_is_refused_before_any_invite() {
+        let app = test_app(Some(ISSUER_KEY)).await;
+        let pbx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        add_sip_device(
+            &app,
+            "bob-dev",
+            "bob",
+            pbx.local_addr().unwrap().port(),
+            true,
+        )
+        .await;
+        for pull in [
+            String::new(),
+            "x".repeat(129),
+            "call\r\nX-Evil: 1".into(),
+            "call id".into(),
+            "call;x=1".into(),
+            "<call>".into(),
+        ] {
+            let (status, body) = app
+                .send(post_as(
+                    "bob",
+                    "/v1/calls",
+                    &make_call_body(serde_json::json!({ "destination_uri": "*11", "pull": pull })),
+                ))
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{pull:?}");
+            assert_eq!(body, r#"{"error":"invalid_pull"}"#);
         }
         quiet_for(&pbx, 200).await;
     }

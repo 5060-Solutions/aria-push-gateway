@@ -222,6 +222,15 @@ When the PBX moves a call to a device it INVITEs it with `X-Aria-Move:
   display name, else its URI), beside `callToken`, `callerUri`, `callerName`.
 - `GET /v1/calls/{token}` (the call offer): `x_aria_move`, omitted otherwise.
 
+When the PBX ends the old device's leg of a moved or pulled call, its BYE
+carries `X-Aria-Ended: moved`. Call status (`GET /v1/calls/{token}/status`)
+then reports `{"status": "ended", "reason": "moved"}`, so the app can say the
+call moved to another device rather than that the far end hung up. Any other
+`X-Aria-Ended` value is ignored.
+
+To pull a call to this device, the app places a call (`POST /v1/calls`) with
+`"pull": "<call id>"`; see [Pull a call](#pull-a-call).
+
 The gateway's source IP is all the PBX sees for a mobile device; apps report
 nearness through the PBX API (`/me/devices/current/proximity`), so the gateway
 does nothing for it.
@@ -505,7 +514,7 @@ alert (iOS without an `alert_token`). `200` whatever the counts.
 | `POST` | `/v1/calls/{token}/hangup` | Hang up active call (sends BYE to PBX) |
 | `POST` | `/v1/calls/{token}/transfer` | Blind- or attended-transfer an active call (sends REFER to PBX) |
 | `POST` | `/v1/calls/{token}/media` | Move an answered call's media to the phone's new address (re-INVITE; see below) |
-| `GET` | `/v1/calls/{token}/status` | Poll call state: `pending`, `active`, `ended` (with `reason`) or `unknown` |
+| `GET` | `/v1/calls/{token}/status` | Poll call state: `pending`, `active`, `ended` (with `reason`, e.g. `bye_from_remote`, `transferred`, `held_for_you`, `moved`) or `unknown` |
 
 Offer, accept, reject, hangup and transfer answer `404` when the token is
 unknown, has expired, or belongs to another user's call. `/status` answers
@@ -538,10 +547,21 @@ cancel it while it rings, include an optional `"client_ref"` (1–64 characters
 of `A-Z a-z 0-9 _ -`). The gateway tracks the pending INVITE under the caller
 and that ref until a final response arrives.
 
+#### Pull a call
+
+To pull one of the user's calls to this device, include `"pull": "<call id>"`
+(1–128 characters of `A-Z a-z 0-9 _ . : -`; the same call id the apps use with
+the PBX's `POST /me/calls/{id}/move`). The gateway adds
+`X-Aria-Pull: <call id>` to the INVITE. aria-cloud-pbx pulls the call when the
+INVITE goes to `*11` with that header: it answers this leg at once, swaps the
+legs and ends the old device's leg (whose status then reads
+`"reason": "moved"`). The PBX decides whether the caller may pull the call;
+the gateway only validates the format.
+
 | Status | Meaning |
 |--------|---------|
 | `200` | Answered: `{"call_token", "sdp_answer"}` |
-| `400` | Malformed body, or `{"error":"invalid_client_ref"}` |
+| `400` | Malformed body, `{"error":"invalid_client_ref"}`, or `{"error":"invalid_pull"}` |
 | `404` | The caller has no active device for `sip_username` + `sip_domain` |
 | `409` | `{"error":"cancelled"}`: cancelled via `/v1/calls/cancel` |
 | `409` | `{"error":"client_ref_in_use"}`: the caller already has a pending call with this `client_ref` |
@@ -663,12 +683,19 @@ re-INVITE carrying the SDP. The `o=` line is the call's previous one with the
 session version incremented (RFC 3264). The answer is
 `200 {"sdp_answer": "<PBX's SDP>"}`.
 
+Concurrent updates of one call are never refused. One re-INVITE runs at a
+time: an update that arrives while one is in flight waits for it and is sent
+next. If a newer update arrives while one waits, only the newer one is sent;
+the superseded request gets the newer one's outcome, with
+`"superseded": true` on a `200` (its `sdp_answer` answers the newer offer).
+The re-INVITE runs to completion even if its HTTP request goes away.
+
 | Status | Meaning |
 |--------|---------|
 | `200` | The PBX accepted. The call's media is now on the new address |
 | `400` | Missing body, or an SDP that is not `v=0` with a `c=` address and an `m=audio` port, contains control characters, or is over 8 KB |
-| `404` | Unknown token, another user's call, or a call that is not answered |
-| `409` | Another media update of this call is in progress |
+| `404` | Unknown token, another user's call, a call that is not answered, or a call that ended while the update waited |
+| `409` | The gateway relays this call's media itself (no re-INVITE needed) |
 | `502` | The PBX refused (the refusal is ACKed). The call stays up on its previous media. Body `{"error":"media_not_acceptable","sip_status":488}` for `488`/`606`, otherwise `{"error":"media_update_rejected","sip_status":N}` (e.g. `491`) |
 | `502` | No body: the re-INVITE could not be sent |
 | `504` | No final response within 8 s |
