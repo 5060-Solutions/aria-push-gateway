@@ -796,7 +796,8 @@ struct MakeCallResponse {
 /// mobile app can set up RTP directly with the remote party).
 ///
 /// The SIP account must belong to an active device the caller owns;
-/// otherwise 404. A `pull` (400 `{"error":"invalid_pull"}` when malformed)
+/// otherwise 404. A `pull` (400 `{"error":"invalid_pull"}` when malformed;
+/// an empty one is the same as none)
 /// is passed to the PBX as `X-Aria-Pull`, asking it to move that call to
 /// this device. With a `client_ref` the ringing call can be cancelled,
 /// in which case this answers 409 `{"error":"cancelled"}`. A final non-2xx
@@ -808,7 +809,9 @@ async fn make_call(
     auth: AuthUser,
     body: Result<Json<MakeCallRequest>, JsonRejection>,
 ) -> Result<Json<MakeCallResponse>, ApiError> {
-    let Json(req) = body.map_err(|_| ApiError::from(StatusCode::BAD_REQUEST))?;
+    let Json(mut req) = body.map_err(|_| ApiError::from(StatusCode::BAD_REQUEST))?;
+    // An empty pull is no pull.
+    req.pull = req.pull.filter(|p| !p.is_empty());
     if req
         .client_ref
         .as_deref()
@@ -1059,10 +1062,6 @@ struct UpdateMediaRequest {
 #[derive(Serialize)]
 struct UpdateMediaResponse {
     sdp_answer: String,
-    /// `true` when a newer update of the call arrived while this one waited
-    /// and was sent instead: `sdp_answer` answers that newer offer.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    superseded: bool,
 }
 
 /// Move an answered call's media: the gateway re-INVITEs the PBX with the
@@ -1070,12 +1069,14 @@ struct UpdateMediaResponse {
 ///
 /// An update that arrives while another of the same call is in flight waits
 /// for it and is sent next; a newer one arriving meanwhile supersedes it,
-/// and the superseded request gets the newer one's outcome with
-/// `"superseded": true`. Updates are never refused for being concurrent.
+/// and the superseded request is answered 409 `{"error":"superseded"}` at
+/// once (only the newest offer is sent). A request waits at most 11 s in
+/// all, then 504.
 ///
 /// 200 `{"sdp_answer": ...}` with the answer; 400 for an unusable SDP; 404
 /// for an unknown call (or one that ended before the update ran); 409 for
-/// a call whose media the gateway relays itself; 502 when the PBX refuses
+/// a call whose media the gateway relays itself (no body) or a superseded
+/// update (`{"error":"superseded"}`); 502 when the PBX refuses
 /// (the call stays up on its previous media), with
 /// `{"error":"media_not_acceptable"|"media_update_rejected","sip_status":N}`;
 /// 504 when the PBX does not answer.
@@ -1087,7 +1088,7 @@ async fn update_media(
 ) -> Result<Json<UpdateMediaResponse>, ApiError> {
     require_call_owner(&state, &auth, &token).await?;
     let Json(req) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
-    let update = state
+    let sdp_answer = state
         .handoff
         .update_media(&token, &req.sdp)
         .await
@@ -1097,6 +1098,7 @@ async fn update_media(
                 MediaUpdateError::InvalidSdp(_) => StatusCode::BAD_REQUEST.into(),
                 MediaUpdateError::NotFound => StatusCode::NOT_FOUND.into(),
                 MediaUpdateError::Conflict => StatusCode::CONFLICT.into(),
+                MediaUpdateError::Superseded => ApiError::coded(StatusCode::CONFLICT, "superseded"),
                 MediaUpdateError::Rejected(sip_status) => {
                     ApiError::pbx_rejected("media_update_rejected", sip_status)
                 }
@@ -1104,10 +1106,7 @@ async fn update_media(
                 MediaUpdateError::Timeout => StatusCode::GATEWAY_TIMEOUT.into(),
             }
         })?;
-    Ok(Json(UpdateMediaResponse {
-        sdp_answer: update.sdp_answer,
-        superseded: update.superseded,
-    }))
+    Ok(Json(UpdateMediaResponse { sdp_answer }))
 }
 
 #[cfg(test)]
@@ -2403,19 +2402,6 @@ Content-Length: 0\r\n\r\n";
         assert_eq!(json["sdp_answer"], answer);
     }
 
-    #[test]
-    fn a_media_answer_says_superseded_only_when_it_was() {
-        let json = |superseded| {
-            serde_json::to_string(&UpdateMediaResponse {
-                sdp_answer: "v=0\r\n".into(),
-                superseded,
-            })
-            .unwrap()
-        };
-        assert_eq!(json(false), r#"{"sdp_answer":"v=0\r\n"}"#);
-        assert_eq!(json(true), r#"{"sdp_answer":"v=0\r\n","superseded":true}"#);
-    }
-
     // ── Outgoing calls ──────────────────────────────────────────────────────
 
     /// A device for SIP account `1001@pbx.example.com` whose registrar is
@@ -3241,11 +3227,17 @@ Content-Length: 0\r\n\r\n";
         assert_eq!(h(&invite, "X-Aria-Pull"), "call-42.a:b_C", "{invite}");
         http.abort();
 
-        // Without one, no header.
-        let app = test_app(Some(ISSUER_KEY)).await;
-        let (_pbx, _gw, invite, http) = place_call(&app, serde_json::json!({})).await;
-        assert!(!invite.contains("X-Aria-Pull"), "{invite}");
-        http.abort();
+        // Without one, or with an empty or null one, no header.
+        for extra in [
+            serde_json::json!({}),
+            serde_json::json!({ "pull": "" }),
+            serde_json::json!({ "pull": null }),
+        ] {
+            let app = test_app(Some(ISSUER_KEY)).await;
+            let (_pbx, _gw, invite, http) = place_call(&app, extra.clone()).await;
+            assert!(!invite.contains("X-Aria-Pull"), "{extra}: {invite}");
+            http.abort();
+        }
     }
 
     /// The PBX's pull refusals reach the app with their SIP status: a 404
@@ -3287,7 +3279,6 @@ Content-Length: 0\r\n\r\n";
         )
         .await;
         for pull in [
-            String::new(),
             "x".repeat(129),
             "call\r\nX-Evil: 1".into(),
             "call id".into(),

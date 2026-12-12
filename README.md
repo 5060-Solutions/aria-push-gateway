@@ -199,7 +199,7 @@ fails over.
 
 **Failover and failback** (unchanged rules, now on every transport). A
 registration moves to the next SRV target on a connect failure, an unanswered
-REGISTER (8 s), 408/5xx (503 `Retry-After` honoured, 5 s–5 min), or two missed
+REGISTER (8 s), 408/5xx (503 `Retry-After` honored, 5 s–5 min), or two missed
 OPTIONS health checks. From a lower-priority target it probes better ones with
 OPTIONS every ~30 s (on a separate connection for TCP/TLS) and moves back to the
 first one that answers. Targets of *equal* priority are load-shared by weight
@@ -551,7 +551,8 @@ and that ref until a final response arrives.
 
 To pull one of the user's calls to this device, include `"pull": "<call id>"`
 (1–128 characters of `A-Z a-z 0-9 _ . : -`; the same call id the apps use with
-the PBX's `POST /me/calls/{id}/move`). The gateway adds
+the PBX's `POST /me/calls/{id}/move`; an empty or `null` `pull` is the same
+as none). The gateway adds
 `X-Aria-Pull: <call id>` to the INVITE. aria-cloud-pbx pulls the call when the
 INVITE goes to `*11` with that header: it answers this leg at once, swaps the
 legs and ends the old device's leg (whose status then reads
@@ -683,26 +684,27 @@ re-INVITE carrying the SDP. The `o=` line is the call's previous one with the
 session version incremented (RFC 3264). The answer is
 `200 {"sdp_answer": "<PBX's SDP>"}`.
 
-Concurrent updates of one call are never refused. One re-INVITE runs at a
-time: an update that arrives while one is in flight waits for it and is sent
-next. If a newer update arrives while one waits, only the newer one is sent;
-the superseded request gets the newer one's outcome, with
-`"superseded": true` on a `200` (its `sdp_answer` answers the newer offer).
-The re-INVITE runs to completion even if its HTTP request goes away.
+One re-INVITE runs at a time per call: an update that arrives while one is
+in flight waits for it and is sent next. Only one update waits: a newer one
+supersedes it, and the superseded request is answered at once with
+`409 {"error":"superseded"}` (only the newest offer is sent, so an answer
+always answers the request's own offer). A request waits at most 11 s in
+all, under the 12 s aria-mobile-core allows an attempt, then gets `504`. The
+re-INVITE runs to completion even if its HTTP request goes away.
 
 | Status | Meaning |
 |--------|---------|
 | `200` | The PBX accepted. The call's media is now on the new address |
 | `400` | Missing body, or an SDP that is not `v=0` with a `c=` address and an `m=audio` port, contains control characters, or is over 8 KB |
 | `404` | Unknown token, another user's call, a call that is not answered, or a call that ended while the update waited |
-| `409` | The gateway relays this call's media itself (no re-INVITE needed) |
+| `409` | No body: the gateway relays this call's media itself (no re-INVITE needed). `{"error":"superseded"}`: a newer update of the call arrived while this one waited, and only the newer one is sent |
 | `502` | The PBX refused (the refusal is ACKed). The call stays up on its previous media. Body `{"error":"media_not_acceptable","sip_status":488}` for `488`/`606`, otherwise `{"error":"media_update_rejected","sip_status":N}` (e.g. `491`) |
 | `502` | No body: the re-INVITE could not be sent |
-| `504` | No final response within 8 s |
+| `504` | No final response within 8 s, or the update waited 11 s in all |
 
 The 2xx is ACKed, and the ACK is sent again if the PBX repeats the 2xx. Over UDP
 the INVITE is retransmitted until a final response. The PBX's media relay must
-honour the new address: aria-cloud-pbx re-points the relay leg on such a
+honor the new address: aria-cloud-pbx re-points the relay leg on such a
 re-INVITE only from the release that implements it (see the release notes).
 
 ### SRTP (SDES)
