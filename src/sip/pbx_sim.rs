@@ -11,7 +11,7 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::mpsc;
 
 use super::message;
-use super::proxy::{SipAccountConfig, SipProxyManager, TestTiming};
+use super::proxy::{OriginateOptions, SipAccountConfig, SipProxyManager, TestTiming};
 use super::resolver::{SrvRecord, SrvResolver, StaticDns};
 use super::transport::{frame, Frame, TlsClient};
 use crate::handoff::HandoffManager;
@@ -642,7 +642,7 @@ async fn an_outgoing_call_from_an_unknown_registrar_goes_to_the_fallback() {
                 sdp,
                 &tenant_account(),
                 "user1",
-                None,
+                OriginateOptions::default(),
                 Arc::new(HandoffManager::new()),
             )
             .await

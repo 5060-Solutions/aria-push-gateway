@@ -179,8 +179,9 @@ pub struct ActiveCall {
     ack_wait: std::sync::Mutex<Option<(u32, oneshot::Sender<()>)>>,
     /// The latest 2xx we sent to an INVITE on this dialog and its CSeq.
     last_2xx: std::sync::Mutex<Option<(u32, String)>>,
-    /// Set while a media-update re-INVITE of ours is outstanding.
-    reinvite_pending: Arc<AtomicBool>,
+    /// Media updates for this call: whether a re-INVITE of ours is being
+    /// run and the newest update waiting for it.
+    media_queue: std::sync::Mutex<MediaQueue>,
     /// The ACK of our latest answered re-INVITE and its CSeq, re-sent if
     /// the PBX repeats its 2xx (our ACK was lost).
     reinvite_ack: std::sync::Mutex<Option<(u32, String)>>,
@@ -216,7 +217,7 @@ impl ActiveCall {
             invite_branch: None,
             ack_wait: std::sync::Mutex::new(None),
             last_2xx: std::sync::Mutex::new(None),
-            reinvite_pending: Arc::new(AtomicBool::new(false)),
+            media_queue: std::sync::Mutex::new(MediaQueue::default()),
             reinvite_ack: std::sync::Mutex::new(None),
             _ended: None,
         }
@@ -716,25 +717,47 @@ impl TransferTarget {
     }
 }
 
-/// Clears a call's "media update outstanding" flag when dropped.
-struct PendingGuard(Arc<AtomicBool>);
+/// Where a media update's outcome (the PBX's SDP answer) goes.
+type MediaWaiter = oneshot::Sender<Result<String, MediaUpdateError>>;
 
-impl Drop for PendingGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
+/// The newest media update of a call waiting for the re-INVITE in flight.
+/// Only one waits: a newer update supersedes it at once.
+struct QueuedMedia {
+    /// The phone's SDP offer.
+    sdp: String,
+    waiter: MediaWaiter,
 }
 
+/// Media-update bookkeeping for one active call: one re-INVITE at a time,
+/// and only the newest update waits for it (a newer one supersedes it).
+#[derive(Default)]
+struct MediaQueue {
+    /// Whether a task is running this call's re-INVITEs.
+    running: bool,
+    next: Option<QueuedMedia>,
+}
+
+fn lock_media(m: &std::sync::Mutex<MediaQueue>) -> std::sync::MutexGuard<'_, MediaQueue> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Longest a media update waits for its outcome, queue included: under
+/// the 12 s aria-mobile-core allows one `update_media` attempt, so the
+/// phone hears 504 rather than giving up on its own.
+const MEDIA_UPDATE_WAIT: Duration = Duration::from_secs(11);
+
 /// Why a media update (re-INVITE) failed.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaUpdateError {
-    /// No active call has this token.
+    /// No active call has this token (or it ended before the update ran).
     NotFound,
     /// The SDP is not a usable audio offer.
     InvalidSdp(&'static str),
-    /// Another media update (or a relayed call, whose media the gateway
-    /// carries itself) — not now.
+    /// A relayed call, whose media the gateway carries itself.
     Conflict,
+    /// A newer update of the same call arrived while this one waited; only
+    /// the newer one is sent.
+    Superseded,
     /// The PBX refused the re-INVITE with this status; the call keeps its
     /// previous media.
     Rejected(u16),
@@ -749,7 +772,8 @@ impl std::fmt::Display for MediaUpdateError {
         match self {
             Self::NotFound => write!(f, "no such active call"),
             Self::InvalidSdp(why) => write!(f, "invalid SDP: {why}"),
-            Self::Conflict => write!(f, "a media update is already in progress"),
+            Self::Conflict => write!(f, "the gateway relays this call's media"),
+            Self::Superseded => write!(f, "superseded by a newer update"),
             Self::Rejected(code) => write!(f, "PBX refused the re-INVITE with {code}"),
             Self::Timeout => write!(f, "no answer to the re-INVITE"),
             Self::Send(e) => write!(f, "send failed: {e}"),
@@ -1131,14 +1155,23 @@ pub struct EndedCallInfo {
 /// Header on a PBX BYE that releases a device into "Hold for me".
 pub const HOLD_WAIT_HEADER: &str = "X-Aria-Hold-Wait";
 
-/// Why a call ended, given the PBX's BYE: released into Hold for me, ended
-/// by a transfer, or hung up by the far end. A blank hold-wait header does
-/// not count.
+/// Header on a PBX BYE that says why the PBX ended this leg; `moved` when
+/// the call was moved or pulled to another device.
+pub const ENDED_HEADER: &str = "X-Aria-Ended";
+
+/// Why a call ended, given the PBX's BYE: released into Hold for me, moved
+/// to another device, ended by a transfer, or hung up by the far end. A
+/// blank hold-wait header does not count; an `X-Aria-Ended` value other
+/// than `moved` is ignored.
 fn bye_reason(bye_raw: &str, transfer_pending: bool) -> &'static str {
     let held =
         message::extract_header(bye_raw, HOLD_WAIT_HEADER).is_some_and(|v| !v.trim().is_empty());
+    let moved = message::extract_header(bye_raw, ENDED_HEADER)
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("moved"));
     if held {
         "held_for_you"
+    } else if moved {
+        "moved"
     } else if transfer_pending {
         "transferred"
     } else {
@@ -2388,13 +2421,21 @@ impl HandoffManager {
     /// in-dialog re-INVITE carrying `sdp` (the phone's new offer, e.g. after
     /// a network change), and return the PBX's SDP answer.
     ///
+    /// One re-INVITE runs at a time per call. An update that arrives while
+    /// one is in flight waits for it and is sent next; at most one waits:
+    /// a newer update supersedes it, and the superseded caller gets
+    /// [`MediaUpdateError::Superseded`] at once. A caller waits at most
+    /// [`MEDIA_UPDATE_WAIT`] in all ([`MediaUpdateError::Timeout`] after
+    /// that; its re-INVITE still runs). The re-INVITEs run in their own
+    /// task, so a caller that goes away never leaves one half done.
+    ///
     /// The offer keeps the call's previous `o=` line with the version
     /// incremented. A 2xx is ACKed (and the ACK repeated if the 2xx is);
     /// a refusal is ACKed per RFC 3261 §17.1.1.3 and leaves the call up on
     /// its previous media. Over UDP the INVITE is retransmitted until a
     /// final response or 8 s; over a stream it is sent once.
     pub async fn update_media(
-        &self,
+        self: &Arc<Self>,
         call_token: &str,
         sdp: &str,
     ) -> Result<String, MediaUpdateError> {
@@ -2405,35 +2446,87 @@ impl HandoffManager {
             .await
             .ok_or(MediaUpdateError::NotFound)?;
 
-        let (dialog, pbx_addr, proxy_reg, contact, offer, cseq, _pending) = {
+        let (tx, rx) = oneshot::channel();
+        let start = {
             let active = self.active.read().await;
             let call = active.get(&call_id).ok_or(MediaUpdateError::NotFound)?;
-            if call.rtp_relay.is_some()
-                || call
-                    .reinvite_pending
-                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_err()
-            {
+            if call.rtp_relay.is_some() {
                 return Err(MediaUpdateError::Conflict);
             }
-            (
-                call.dialog.clone(),
-                call.pbx_addr,
-                call.proxy_reg.clone(),
-                call.contact.clone(),
-                next_session_version(&call.local_sdp, sdp),
-                call.next_cseq(),
-                // Cleared on drop, so a caller that goes away mid-update
-                // (the HTTP request is cancelled) cannot wedge the call.
-                PendingGuard(call.reinvite_pending.clone()),
-            )
+            let mut queue = lock_media(&call.media_queue);
+            if let Some(older) = queue.next.replace(QueuedMedia {
+                sdp: sdp.to_string(),
+                waiter: tx,
+            }) {
+                tracing::info!(call_id = %call_id, "A newer media update supersedes a queued one");
+                let _ = older.waiter.send(Err(MediaUpdateError::Superseded));
+            }
+            !std::mem::replace(&mut queue.running, true)
         };
-        let result = self
-            .run_reinvite(
-                &call_id, &dialog, pbx_addr, &proxy_reg, &contact, &offer, cseq,
-            )
-            .await;
-        result
+        if start {
+            let mgr = Arc::clone(self);
+            tokio::spawn(async move {
+                let runner = Arc::clone(&mgr);
+                let id = call_id.clone();
+                let run = tokio::spawn(async move { runner.run_media_updates(&id).await });
+                if run.await.is_err() {
+                    // The runner panicked: free the call's queue so later
+                    // updates are not left waiting forever behind it.
+                    tracing::error!(call_id = %call_id, "Media update runner failed");
+                    mgr.reset_media_queue(&call_id).await;
+                }
+            });
+        }
+        // The sender is dropped unanswered only if the call ends first.
+        match tokio::time::timeout(MEDIA_UPDATE_WAIT, rx).await {
+            Ok(outcome) => outcome.unwrap_or(Err(MediaUpdateError::NotFound)),
+            Err(_) => Err(MediaUpdateError::Timeout),
+        }
+    }
+
+    /// After a runner failed: no update is running for the call, and the
+    /// queued one (if any) is dropped, so its waiters get `NotFound`.
+    async fn reset_media_queue(&self, call_id: &str) {
+        let active = self.active.read().await;
+        if let Some(call) = active.get(call_id) {
+            let mut queue = lock_media(&call.media_queue);
+            queue.running = false;
+            queue.next = None;
+        }
+    }
+
+    /// Send a call's queued media updates one after another until none is
+    /// left or the call is gone (its queue, and the waiters in it, go with
+    /// it).
+    async fn run_media_updates(&self, call_id: &str) {
+        loop {
+            let (waiter, dialog, pbx_addr, proxy_reg, contact, offer, cseq) = {
+                let active = self.active.read().await;
+                let Some(call) = active.get(call_id) else {
+                    return;
+                };
+                let mut queue = lock_media(&call.media_queue);
+                let Some(job) = queue.next.take() else {
+                    queue.running = false;
+                    return;
+                };
+                (
+                    job.waiter,
+                    call.dialog.clone(),
+                    call.pbx_addr,
+                    call.proxy_reg.clone(),
+                    call.contact.clone(),
+                    next_session_version(&call.local_sdp, &job.sdp),
+                    call.next_cseq(),
+                )
+            };
+            let result = self
+                .run_reinvite(
+                    call_id, &dialog, pbx_addr, &proxy_reg, &contact, &offer, cseq,
+                )
+                .await;
+            let _ = waiter.send(result);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3581,25 +3674,271 @@ Content-Length: 0\r\n\r\n";
         );
     }
 
+    /// Start a media update of call "tok" to `ip` in its own task.
+    fn spawn_update(
+        mgr: &Arc<HandoffManager>,
+        ip: &str,
+    ) -> tokio::task::JoinHandle<Result<String, MediaUpdateError>> {
+        let mgr = mgr.clone();
+        let sdp = sdp_at(ip, 40000, 1);
+        tokio::spawn(async move { mgr.update_media("tok", &sdp).await })
+    }
+
+    /// Wait until the update to `ip` is the one queued behind the re-INVITE
+    /// in flight: the queue itself says so, so no timing is assumed.
+    async fn queued(mgr: &Arc<HandoffManager>, ip: &str) {
+        let want = format!("c=IN IP4 {ip}\r\n");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            {
+                let active = mgr.active.read().await;
+                let call = &active["outbound-call-1"];
+                if lock_media(&call.media_queue)
+                    .next
+                    .as_ref()
+                    .is_some_and(|q| q.sdp.contains(&want))
+                {
+                    return;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the update to {ip} was never queued"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Wait until nothing arrives on `sock` for `ms`.
+    async fn nothing_for(sock: &tokio::net::UdpSocket, ms: u64) {
+        let mut buf = vec![0u8; 65535];
+        let got = tokio::time::timeout(Duration::from_millis(ms), sock.recv(&mut buf)).await;
+        assert!(
+            got.is_err(),
+            "unexpected: {}",
+            String::from_utf8_lossy(&buf[..got.unwrap().unwrap()])
+        );
+    }
+
     #[tokio::test]
-    async fn concurrent_media_updates_are_refused() {
+    async fn a_media_update_during_another_waits_and_is_sent_next() {
         let Harness { mgr, pbx } = outgoing_call_harness().await;
-        let task = {
-            let mgr = mgr.clone();
-            tokio::spawn(async move {
-                mgr.update_media("tok", &sdp_at("198.51.100.7", 40000, 1))
-                    .await
-            })
-        };
-        let invite = recv_text(&pbx).await;
+        let first = spawn_update(&mgr, "198.51.100.7");
+        let invite1 = recv_text(&pbx).await;
+        let second = spawn_update(&mgr, "198.51.100.8");
+        queued(&mgr, "198.51.100.8").await;
+        // One re-INVITE at a time.
+        nothing_for(&pbx, 300).await;
+        assert!(!second.is_finished(), "the second update is not refused");
+
+        let answer1 = sdp_at("203.0.113.9", 30000, 2);
+        mgr.handle_refer_response(&answer_to(&invite1, "200 OK", &answer1))
+            .await;
+        assert_eq!(first.await.unwrap().unwrap(), answer1);
+        let ack1 = recv_text(&pbx).await;
+        assert!(ack1.starts_with("ACK "), "{ack1}");
+
+        let invite2 = recv_text(&pbx).await;
+        assert!(invite2.starts_with("INVITE "), "{invite2}");
+        assert!(invite2.contains("c=IN IP4 198.51.100.8\r\n"), "{invite2}");
         assert_eq!(
-            mgr.update_media("tok", &sdp_at("198.51.100.8", 40000, 1))
+            message::extract_header(&invite2, "CSeq").unwrap(),
+            "4 INVITE"
+        );
+        let answer2 = sdp_at("203.0.113.9", 30002, 3);
+        mgr.handle_refer_response(&answer_to(&invite2, "200 OK", &answer2))
+            .await;
+        assert_eq!(second.await.unwrap().unwrap(), answer2);
+    }
+
+    /// Only the newest queued update waits: an older one is answered
+    /// `Superseded` at once (never another offer's answer), and only the
+    /// newest offer is sent.
+    #[tokio::test]
+    async fn a_newer_queued_media_update_supersedes_an_older_one() {
+        let Harness { mgr, pbx } = outgoing_call_harness().await;
+        let first = spawn_update(&mgr, "198.51.100.7");
+        let invite1 = recv_text(&pbx).await;
+        let older = spawn_update(&mgr, "198.51.100.8");
+        queued(&mgr, "198.51.100.8").await;
+        let newer = spawn_update(&mgr, "198.51.100.9");
+        assert_eq!(older.await.unwrap(), Err(MediaUpdateError::Superseded));
+        queued(&mgr, "198.51.100.9").await;
+
+        mgr.handle_refer_response(&answer_to(&invite1, "200 OK", "v=0\r\n"))
+            .await;
+        first.await.unwrap().unwrap();
+        let _ack1 = recv_text(&pbx).await;
+
+        let invite2 = recv_text(&pbx).await;
+        assert!(invite2.contains("c=IN IP4 198.51.100.9\r\n"), "{invite2}");
+        let answer = sdp_at("203.0.113.9", 30004, 4);
+        mgr.handle_refer_response(&answer_to(&invite2, "200 OK", &answer))
+            .await;
+        let _ack2 = recv_text(&pbx).await;
+        nothing_for(&pbx, 300).await;
+        assert_eq!(newer.await.unwrap().unwrap(), answer);
+    }
+
+    /// Three updates arrive while one is in flight: the first two are
+    /// superseded in turn, and only the third is sent, next.
+    #[tokio::test]
+    async fn of_many_concurrent_media_updates_only_the_newest_is_sent() {
+        let Harness { mgr, pbx } = outgoing_call_harness().await;
+        let first = spawn_update(&mgr, "198.51.100.7");
+        let invite1 = recv_text(&pbx).await;
+        let mut waiting = Vec::new();
+        for ip in ["198.51.100.10", "198.51.100.11", "198.51.100.12"] {
+            waiting.push(spawn_update(&mgr, ip));
+            queued(&mgr, ip).await;
+        }
+        let last = waiting.pop().unwrap();
+        for task in waiting {
+            assert_eq!(task.await.unwrap(), Err(MediaUpdateError::Superseded));
+        }
+        mgr.handle_refer_response(&answer_to(&invite1, "200 OK", "v=0\r\n"))
+            .await;
+        first.await.unwrap().unwrap();
+        let _ack1 = recv_text(&pbx).await;
+        let invite2 = recv_text(&pbx).await;
+        assert!(invite2.contains("c=IN IP4 198.51.100.12\r\n"), "{invite2}");
+        assert_eq!(
+            message::extract_header(&invite2, "CSeq").unwrap(),
+            "4 INVITE"
+        );
+        mgr.handle_refer_response(&answer_to(&invite2, "200 OK", "v=0\r\n"))
+            .await;
+        assert_eq!(last.await.unwrap().unwrap(), "v=0\r\n");
+        let _ack2 = recv_text(&pbx).await;
+        nothing_for(&pbx, 300).await;
+    }
+
+    /// The re-INVITE in flight is refused (488, 491): its caller hears so,
+    /// and the queued update is still sent next.
+    #[tokio::test]
+    async fn a_failed_media_update_does_not_stop_the_queued_one() {
+        for refusal in ["488 Not Acceptable Here", "491 Request Pending"] {
+            let Harness { mgr, pbx } = outgoing_call_harness().await;
+            let first = spawn_update(&mgr, "198.51.100.7");
+            let invite1 = recv_text(&pbx).await;
+            let second = spawn_update(&mgr, "198.51.100.8");
+            queued(&mgr, "198.51.100.8").await;
+            mgr.handle_refer_response(&answer_to(&invite1, refusal, ""))
+                .await;
+            let code: u16 = refusal[..3].parse().unwrap();
+            assert_eq!(
+                first.await.unwrap(),
+                Err(MediaUpdateError::Rejected(code)),
+                "{refusal}"
+            );
+            let ack1 = recv_text(&pbx).await;
+            assert!(ack1.starts_with("ACK "), "{refusal}: {ack1}");
+            let invite2 = recv_text(&pbx).await;
+            assert!(invite2.contains("c=IN IP4 198.51.100.8\r\n"), "{invite2}");
+            mgr.handle_refer_response(&answer_to(&invite2, "200 OK", "v=0\r\n"))
+                .await;
+            assert_eq!(second.await.unwrap().unwrap(), "v=0\r\n", "{refusal}");
+        }
+    }
+
+    /// The re-INVITE in flight gets no answer at all: its caller hears
+    /// `Timeout`, and the queued update is still sent next.
+    #[tokio::test]
+    async fn a_timed_out_media_update_does_not_stop_the_queued_one() {
+        let Harness { mgr, pbx } = outgoing_call_harness().await;
+        let first = spawn_update(&mgr, "198.51.100.7");
+        let _invite1 = recv_text(&pbx).await;
+        let second = spawn_update(&mgr, "198.51.100.8");
+        queued(&mgr, "198.51.100.8").await;
+        assert_eq!(first.await.unwrap(), Err(MediaUpdateError::Timeout));
+        // Retransmissions of the first, then the second.
+        let invite2 = loop {
+            let mut buf = vec![0u8; 65535];
+            let len = tokio::time::timeout(Duration::from_secs(10), pbx.recv(&mut buf))
+                .await
+                .expect("the queued update was never sent")
+                .unwrap();
+            let msg = String::from_utf8_lossy(&buf[..len]).into_owned();
+            if msg.contains("c=IN IP4 198.51.100.8\r\n") {
+                break msg;
+            }
+        };
+        mgr.handle_refer_response(&answer_to(&invite2, "200 OK", "v=0\r\n"))
+            .await;
+        assert_eq!(second.await.unwrap().unwrap(), "v=0\r\n");
+    }
+
+    /// A relayed call's media is the gateway's own: an update is refused.
+    #[tokio::test]
+    async fn a_relayed_calls_media_update_is_a_conflict() {
+        let Harness { mgr, pbx } = outgoing_call_harness().await;
+        {
+            let (relay, _, _) = crate::sip::rtp_relay::RtpRelay::allocate().await.unwrap();
+            let mut active = mgr.active.write().await;
+            active.get_mut("outbound-call-1").unwrap().rtp_relay = Some(Arc::new(relay));
+        }
+        assert_eq!(
+            mgr.update_media("tok", &sdp_at("198.51.100.7", 40000, 1))
                 .await,
             Err(MediaUpdateError::Conflict)
         );
+        nothing_for(&pbx, 200).await;
+    }
+
+    /// A runner that failed leaves the call able to take updates again.
+    #[tokio::test]
+    async fn a_reset_media_queue_takes_updates_again() {
+        let Harness { mgr, pbx } = outgoing_call_harness().await;
+        {
+            let active = mgr.active.read().await;
+            let mut queue = lock_media(&active["outbound-call-1"].media_queue);
+            // As a runner that died mid-update leaves it.
+            queue.running = true;
+        }
+        mgr.reset_media_queue("outbound-call-1").await;
+        let task = spawn_update(&mgr, "198.51.100.7");
+        let invite = recv_text(&pbx).await;
         mgr.handle_refer_response(&answer_to(&invite, "200 OK", "v=0\r\n"))
             .await;
-        task.await.unwrap().unwrap();
+        assert_eq!(task.await.unwrap().unwrap(), "v=0\r\n");
+    }
+
+    #[tokio::test]
+    async fn a_media_update_whose_caller_left_still_completes_and_the_next_runs() {
+        let Harness { mgr, pbx } = outgoing_call_harness().await;
+        let first = spawn_update(&mgr, "198.51.100.7");
+        let invite1 = recv_text(&pbx).await;
+        // The HTTP request of the first update goes away.
+        first.abort();
+        let second = spawn_update(&mgr, "198.51.100.8");
+        queued(&mgr, "198.51.100.8").await;
+        mgr.handle_refer_response(&answer_to(&invite1, "200 OK", "v=0\r\n"))
+            .await;
+        let ack1 = recv_text(&pbx).await;
+        assert!(
+            ack1.starts_with("ACK "),
+            "the abandoned update is ACKed: {ack1}"
+        );
+        let invite2 = recv_text(&pbx).await;
+        assert!(invite2.contains("c=IN IP4 198.51.100.8\r\n"), "{invite2}");
+        mgr.handle_refer_response(&answer_to(&invite2, "200 OK", "v=0\r\n"))
+            .await;
+        assert_eq!(second.await.unwrap().unwrap(), "v=0\r\n");
+    }
+
+    #[tokio::test]
+    async fn a_queued_media_update_of_a_call_that_ends_is_not_found() {
+        let Harness { mgr, pbx } = outgoing_call_harness().await;
+        let first = spawn_update(&mgr, "198.51.100.7");
+        let invite1 = recv_text(&pbx).await;
+        let second = spawn_update(&mgr, "198.51.100.8");
+        queued(&mgr, "198.51.100.8").await;
+        mgr.hangup_call("tok").await.unwrap();
+        assert_eq!(second.await.unwrap(), Err(MediaUpdateError::NotFound));
+        // Finish the first re-INVITE so it does not retransmit on.
+        mgr.handle_refer_response(&answer_to(&invite1, "200 OK", "v=0\r\n"))
+            .await;
+        first.abort();
     }
 
     #[tokio::test]
@@ -4703,6 +5042,21 @@ Content-Length: 0\r\n\r\n";
     }
 
     #[test]
+    fn a_moved_bye_is_moved_even_mid_transfer() {
+        for bye in [
+            "BYE sip:a SIP/2.0\r\nX-Aria-Ended: moved\r\n\r\n",
+            "BYE sip:a SIP/2.0\r\nx-aria-ended:  Moved \r\n\r\n",
+        ] {
+            assert_eq!(bye_reason(bye, false), "moved", "{bye}");
+            assert_eq!(bye_reason(bye, true), "moved", "{bye}");
+        }
+        for other in ["", "transferred", "moved-ish"] {
+            let bye = format!("BYE sip:a SIP/2.0\r\nX-Aria-Ended: {other}\r\n\r\n");
+            assert_eq!(bye_reason(&bye, false), "bye_from_remote", "{bye}");
+        }
+    }
+
+    #[test]
     fn a_hold_wait_bye_is_held_for_you_even_mid_transfer() {
         assert_eq!(
             bye_reason("BYE sip:a SIP/2.0\r\nX-Aria-Hold-Wait: hw-1\r\n\r\n", true),
@@ -4739,6 +5093,41 @@ Content-Length: 0\r\n\r\n";
             CallStatus::Ended(info) => assert_eq!(info.reason, "held_for_you"),
             _ => panic!("the call should have ended"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_moved_bye_from_the_pbx_ends_the_call_as_moved_in_its_status() {
+        let h = attended_harness().await;
+        let call_id = "inbound-call-1";
+        let (local, remote, socket) = {
+            let calls = h.mgr.active.read().await;
+            let c = &calls[call_id];
+            (
+                c.dialog.local.clone(),
+                c.dialog.remote.clone(),
+                c.socket.clone(),
+            )
+        };
+        let bye = format!(
+            "BYE sip:aria-gateway@127.0.0.1 SIP/2.0\r\n\
+             Via: SIP/2.0/UDP 10.0.0.1:5060;branch=z9hG4bK-bye\r\n\
+             From: {remote}\r\nTo: {local}\r\nCall-ID: {call_id}\r\n\
+             CSeq: 900 BYE\r\nX-Aria-Ended: moved\r\nContent-Length: 0\r\n\r\n"
+        );
+        let owner = h
+            .mgr
+            .handle_bye_from_pbx(call_id, &bye, h.pbx_in.local_addr().unwrap(), &socket)
+            .await
+            .unwrap();
+        assert!(owner.is_some());
+        match h.mgr.get_call_status(&h.in_token).await {
+            CallStatus::Ended(info) => assert_eq!(info.reason, "moved"),
+            _ => panic!("the call should have ended"),
+        }
+        let json = status_json(&h.mgr.get_call_status(&h.in_token).await);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["status"], "ended", "{json}");
+        assert_eq!(v["reason"], "moved", "{json}");
     }
 
     #[tokio::test]

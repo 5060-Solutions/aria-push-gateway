@@ -44,6 +44,9 @@ pub struct OutgoingInvite {
     pub call_id: String,
     pub from_tag: String,
     pub sdp_offer: String,
+    /// The call to pull to this device, sent as `X-Aria-Pull`; validated
+    /// by [`super::proxy::is_valid_pull`].
+    pub pull: Option<String>,
     pub owner_user_id: String,
     pub handoff: Arc<HandoffManager>,
     pub ring_timeout: Duration,
@@ -97,6 +100,9 @@ impl OutgoingInvite {
         );
         if let Some((name, value)) = auth {
             msg.push_str(&format!("{name}: {value}\r\n"));
+        }
+        if let Some(pull) = &self.pull {
+            msg.push_str(&format!("{}: {pull}\r\n", super::proxy::PULL_HEADER));
         }
         msg.push_str(&format!(
             "Content-Length: {}\r\n\r\n{}",
