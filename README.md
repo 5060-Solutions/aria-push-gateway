@@ -225,7 +225,11 @@ When the PBX moves a call to a device it INVITEs it with `X-Aria-Move:
 When the PBX ends the old device's leg of a moved or pulled call, its BYE
 carries `X-Aria-Ended: moved`. Call status (`GET /v1/calls/{token}/status`)
 then reports `{"status": "ended", "reason": "moved"}`, so the app can say the
-call moved to another device rather than that the far end hung up. Any other
+call moved to another device rather than that the far end hung up. If the new
+device sends no RTP within about 4 s of answering a move or pull, the PBX hangs
+that call up with `X-Aria-Ended: no_media` (case-insensitive) and status reports
+`{"status": "ended", "reason": "no_media"}`; the call stays on the old device.
+Hold for me (`X-Aria-Hold-Wait`) still takes precedence over both. Any other
 `X-Aria-Ended` value is ignored.
 
 To pull a call to this device, the app places a call (`POST /v1/calls`) with
@@ -514,7 +518,7 @@ alert (iOS without an `alert_token`). `200` whatever the counts.
 | `POST` | `/v1/calls/{token}/hangup` | Hang up active call (sends BYE to PBX) |
 | `POST` | `/v1/calls/{token}/transfer` | Blind- or attended-transfer an active call (sends REFER to PBX) |
 | `POST` | `/v1/calls/{token}/media` | Move an answered call's media to the phone's new address (re-INVITE; see below) |
-| `GET` | `/v1/calls/{token}/status` | Poll call state: `pending`, `active`, `ended` (with `reason`, e.g. `bye_from_remote`, `transferred`, `held_for_you`, `moved`) or `unknown` |
+| `GET` | `/v1/calls/{token}/status` | Poll call state: `pending`, `active`, `ended` (with `reason`, e.g. `bye_from_remote`, `transferred`, `held_for_you`, `moved`, `no_media`) or `unknown` |
 
 Offer, accept, reject, hangup and transfer answer `404` when the token is
 unknown, has expired, or belongs to another user's call. `/status` answers
@@ -700,7 +704,7 @@ re-INVITE runs to completion even if its HTTP request goes away.
 | `409` | No body: the gateway relays this call's media itself (no re-INVITE needed). `{"error":"superseded"}`: a newer update of the call arrived while this one waited, and only the newer one is sent |
 | `502` | The PBX refused (the refusal is ACKed). The call stays up on its previous media. Body `{"error":"media_not_acceptable","sip_status":488}` for `488`/`606`, otherwise `{"error":"media_update_rejected","sip_status":N}` (e.g. `491`) |
 | `502` | No body: the re-INVITE could not be sent |
-| `504` | No final response within 8 s, or the update waited 11 s in all |
+| `504` | No final response within 8 s, or the update waited 11 s in all. The outcome is unknown: the re-INVITE may still succeed afterwards, so the client resends its current offer (once) rather than treating it as failed. `409 superseded` is final: do not retry |
 
 The 2xx is ACKed, and the ACK is sent again if the PBX repeats the 2xx. Over UDP
 the INVITE is retransmitted until a final response. The PBX's media relay must

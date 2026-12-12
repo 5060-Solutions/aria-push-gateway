@@ -1156,22 +1156,29 @@ pub struct EndedCallInfo {
 pub const HOLD_WAIT_HEADER: &str = "X-Aria-Hold-Wait";
 
 /// Header on a PBX BYE that says why the PBX ended this leg; `moved` when
-/// the call was moved or pulled to another device.
+/// the call was moved or pulled to another device, `no_media` when the PBX
+/// hung up a moved or pulled call because the new device sent no RTP.
 pub const ENDED_HEADER: &str = "X-Aria-Ended";
 
 /// Why a call ended, given the PBX's BYE: released into Hold for me, moved
-/// to another device, ended by a transfer, or hung up by the far end. A
-/// blank hold-wait header does not count; an `X-Aria-Ended` value other
-/// than `moved` is ignored.
+/// to another device, hung up for lack of media, ended by a transfer, or
+/// hung up by the far end. A blank hold-wait header does not count; an
+/// `X-Aria-Ended` value other than `moved` or `no_media` is ignored.
 fn bye_reason(bye_raw: &str, transfer_pending: bool) -> &'static str {
     let held =
         message::extract_header(bye_raw, HOLD_WAIT_HEADER).is_some_and(|v| !v.trim().is_empty());
-    let moved = message::extract_header(bye_raw, ENDED_HEADER)
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("moved"));
+    let ended = message::extract_header(bye_raw, ENDED_HEADER);
+    let ended_is = |want: &str| {
+        ended
+            .as_ref()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(want))
+    };
     if held {
         "held_for_you"
-    } else if moved {
+    } else if ended_is("moved") {
         "moved"
+    } else if ended_is("no_media") {
+        "no_media"
     } else if transfer_pending {
         "transferred"
     } else {
@@ -5054,6 +5061,20 @@ Content-Length: 0\r\n\r\n";
             let bye = format!("BYE sip:a SIP/2.0\r\nX-Aria-Ended: {other}\r\n\r\n");
             assert_eq!(bye_reason(&bye, false), "bye_from_remote", "{bye}");
         }
+    }
+
+    #[test]
+    fn a_no_media_bye_is_no_media_even_mid_transfer() {
+        for bye in [
+            "BYE sip:a SIP/2.0\r\nX-Aria-Ended: no_media\r\n\r\n",
+            "BYE sip:a SIP/2.0\r\nx-aria-ended:  No_Media \r\n\r\n",
+        ] {
+            assert_eq!(bye_reason(bye, false), "no_media", "{bye}");
+            assert_eq!(bye_reason(bye, true), "no_media", "{bye}");
+        }
+        // Hold for me still comes first.
+        let both = "BYE sip:a SIP/2.0\r\nX-Aria-Hold-Wait: hw-1\r\nX-Aria-Ended: no_media\r\n\r\n";
+        assert_eq!(bye_reason(both, false), "held_for_you");
     }
 
     #[test]
