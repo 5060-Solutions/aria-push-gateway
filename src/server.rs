@@ -3248,6 +3248,32 @@ Content-Length: 0\r\n\r\n";
         http.abort();
     }
 
+    /// The PBX's pull refusals reach the app with their SIP status: a 404
+    /// ("No Call To Pull", the call may be on another node) is the app's
+    /// signal to fall back to the move API, a 491 to try again.
+    #[tokio::test]
+    async fn a_refused_pull_reports_its_sip_status() {
+        for (line, code) in [("404 No Call To Pull", 404), ("491 Request Pending", 491)] {
+            let app = test_app(Some(ISSUER_KEY)).await;
+            let (pbx, gw, invite, http) = place_call(
+                &app,
+                serde_json::json!({ "destination_uri": "*11", "pull": "call-42" }),
+            )
+            .await;
+            let refusal = pbx_reply(&invite, line, "", "");
+            pbx.send_to(refusal.as_bytes(), gw).await.unwrap();
+            let (ack, _) = recv_from(&pbx).await;
+            assert!(ack.starts_with("ACK "), "{ack}");
+            let (status, body) = http_result(http).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{line}");
+            assert_eq!(
+                body,
+                format!(r#"{{"error":"call_failed","sip_status":{code}}}"#),
+                "{line}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn an_invalid_pull_is_refused_before_any_invite() {
         let app = test_app(Some(ISSUER_KEY)).await;

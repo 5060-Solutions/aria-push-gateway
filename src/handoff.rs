@@ -2468,10 +2468,31 @@ impl HandoffManager {
         };
         if start {
             let mgr = Arc::clone(self);
-            tokio::spawn(async move { mgr.run_media_updates(&call_id).await });
+            tokio::spawn(async move {
+                let runner = Arc::clone(&mgr);
+                let id = call_id.clone();
+                let run = tokio::spawn(async move { runner.run_media_updates(&id).await });
+                if run.await.is_err() {
+                    // The runner panicked: free the call's queue so later
+                    // updates are not left waiting forever behind it.
+                    tracing::error!(call_id = %call_id, "Media update runner failed");
+                    mgr.reset_media_queue(&call_id).await;
+                }
+            });
         }
         // The sender is dropped unanswered only if the call ends first.
         rx.await.unwrap_or(Err(MediaUpdateError::NotFound))
+    }
+
+    /// After a runner failed: no update is running for the call, and the
+    /// queued one (if any) is dropped, so its waiters get `NotFound`.
+    async fn reset_media_queue(&self, call_id: &str) {
+        let active = self.active.read().await;
+        if let Some(call) = active.get(call_id) {
+            let mut queue = lock_media(&call.media_queue);
+            queue.running = false;
+            queue.next = None;
+        }
     }
 
     /// Send a call's queued media updates one after another until none is
