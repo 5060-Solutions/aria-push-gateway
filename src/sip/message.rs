@@ -140,9 +140,30 @@ pub fn extract_from_uri(msg: &str) -> Option<(String, String)> {
     rsip::sip_parser::extract_sip_uri(&extract_header(msg, "From")?)
 }
 
-/// Quoted display name of the From header.
+/// Display name of the From header, unquoted.
+///
+/// A quoted-string may hold an escaped quote or backslash (RFC 3261 §25.1);
+/// the PBX writes them that way (`"Pat \"PD\" Doe"`), and the library's
+/// reader stops at the first quote it sees, showing `Pat \`.
 pub fn extract_display_name(msg: &str) -> Option<String> {
-    rsip::sip_parser::extract_display_name_from_value(&extract_header(msg, "From")?)
+    let from = extract_header(msg, "From")?;
+    let value = from.trim_start();
+    let name = if let Some(quoted) = value.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = quoted.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => out.extend(chars.next()),
+                '"' => break,
+                c => out.push(c),
+            }
+        }
+        out
+    } else {
+        value.split_once('<')?.0.to_string()
+    };
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// The `reg-id` of the gateway's one flow per user (RFC 5626 section 4.2).
@@ -732,6 +753,24 @@ pub fn build_cancel(invite: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_from_display_name_is_unescaped_whole() {
+        let invite =
+            |from: &str| format!("INVITE sip:a@b SIP/2.0\r\nFrom: {from}\r\nTo: <sip:a@b>\r\n\r\n");
+        let name = |from: &str| super::extract_display_name(&invite(from));
+        assert_eq!(
+            name(r#""Pat \"PD\" O\\Neil" <sip:1002@pbx>;tag=x"#).as_deref(),
+            Some(r#"Pat "PD" O\Neil"#)
+        );
+        assert_eq!(
+            name("\"Front Desk\" <sip:1002@pbx>").as_deref(),
+            Some("Front Desk")
+        );
+        assert_eq!(name("Bob <sip:1002@pbx>").as_deref(), Some("Bob"));
+        assert_eq!(name("<sip:1002@pbx>;tag=x"), None);
+        assert_eq!(name("\"\" <sip:1002@pbx>"), None);
+    }
+
     use super::*;
 
     #[test]
