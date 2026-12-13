@@ -146,6 +146,9 @@ fn split_unquoted(s: &str, sep: char) -> Vec<&str> {
 /// The longest hold-return business name the gateway passes on.
 pub const HOLD_RETURN_NAME_MAX: usize = 64;
 
+/// The longest `X-Aria-Returning` value the gateway passes on.
+pub const RETURNING_MAX: usize = 32;
+
 /// Header text made safe to hand to an app: control characters (CR and LF
 /// included), `"`, `<`, `>` and `\` are dropped, whitespace is collapsed,
 /// and the result is cut to `max_chars` characters.

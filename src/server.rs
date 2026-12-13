@@ -1666,6 +1666,27 @@ Content-Length: 0\r\n\r\n";
     }
 
     #[tokio::test]
+    async fn the_call_offer_carries_returning() {
+        let app = test_app(Some(ISSUER_KEY)).await;
+        app.add_device("bob-dev", "bob", true).await;
+        let invite = INVITE.replace("Content-Length", "X-Aria-Returning: move\r\nContent-Length");
+        let (_pbx, token) = pending_call_with(&app, "bob-dev", &invite).await;
+        let (status, body) = app
+            .call(Method::GET, &format!("/v1/calls/{token}"), "bob")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let offer: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(offer["x_aria_returning"], "move");
+
+        let (_pbx2, plain_token) = pending_call_for(&app, "bob-dev").await;
+        let (_, body) = app
+            .call(Method::GET, &format!("/v1/calls/{plain_token}"), "bob")
+            .await;
+        let plain: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(plain.get("x_aria_returning").is_none());
+    }
+
+    #[tokio::test]
     async fn incoming_call_can_be_accepted_by_the_owner() {
         let app = test_app(Some(ISSUER_KEY)).await;
         app.add_device("bob-dev", "bob", true).await;
