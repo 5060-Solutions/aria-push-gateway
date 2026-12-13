@@ -1348,6 +1348,10 @@ mod tests {
         let empty =
             IncomingCallExtras::from_invite("INVITE sip:a@b SIP/2.0\r\nX-Aria-Returning: \r\n\r\n");
         assert!(empty.returning.is_none());
+        let blank = IncomingCallExtras::from_invite(
+            "INVITE sip:a@b SIP/2.0\r\nX-Aria-Returning:    \r\n\r\n",
+        );
+        assert!(blank.returning.is_none());
         let absent = IncomingCallExtras::from_invite("INVITE sip:a@b SIP/2.0\r\n\r\n");
         assert!(absent.returning.is_none());
         let dirty = IncomingCallExtras::from_invite(&format!(

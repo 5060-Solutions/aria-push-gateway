@@ -332,7 +332,9 @@ and not empty:
 - `GET /v1/calls/{token}` (the call offer): `x_aria_returning`, omitted
   otherwise.
 
-Apps that do not know the field ignore it and ring the call as usual.
+Apps should treat any non-empty value as a call coming back (`move` is the
+only value today; compare it without regard to case). Apps that do not know
+the field ignore it and ring the call as usual.
 
 ## Deploying
 
