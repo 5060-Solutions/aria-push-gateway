@@ -75,6 +75,70 @@ pub fn extract_header(msg: &str, name: &str) -> Option<String> {
         .map(|(_, value)| value)
 }
 
+/// `cancel_reason` when another device or leg answered the call: the CANCEL
+/// carried `Reason: SIP;cause=200` (RFC 3326, "Call completed elsewhere").
+pub const CANCEL_ANSWERED_ELSEWHERE: &str = "answered_elsewhere";
+/// `cancel_reason` when one 30 s round of a call coming back
+/// (`X-Aria-Returning`) timed out and the PBX rings it again: the CANCEL
+/// carried `Reason: SIP;cause=480`.
+pub const CANCEL_ROUND_ENDED: &str = "round_ended";
+
+/// Why the PBX CANCELled a ringing call, from the CANCEL's `Reason` headers
+/// (RFC 3326), for the app: [`CANCEL_ANSWERED_ELSEWHERE`] for `SIP` cause
+/// 200, [`CANCEL_ROUND_ENDED`] for cause 480, `None` for anything else or no
+/// reason (the caller gave up: a missed call).
+///
+/// Every `Reason` header and every comma-separated value in it is read; the
+/// first value whose protocol is `SIP` (any case) with an integer `cause`
+/// decides. `Q.850` and other protocols are ignored, and so is the quoted
+/// `text`: only the cause number counts.
+pub fn cancel_reason(msg: &str) -> Option<&'static str> {
+    let cause = extract_all_headers(msg, "Reason")
+        .iter()
+        .flat_map(|line| split_unquoted(line, ','))
+        .find_map(|value| {
+            let mut parts = split_unquoted(value, ';').into_iter();
+            if !parts.next()?.trim().eq_ignore_ascii_case("SIP") {
+                return None;
+            }
+            parts.find_map(|param| {
+                let (name, v) = param.split_once('=')?;
+                if !name.trim().eq_ignore_ascii_case("cause") {
+                    return None;
+                }
+                v.trim().parse::<u16>().ok()
+            })
+        })?;
+    match cause {
+        200 => Some(CANCEL_ANSWERED_ELSEWHERE),
+        480 => Some(CANCEL_ROUND_ENDED),
+        _ => None,
+    }
+}
+
+/// Split `s` at `sep`, except inside a quoted string (where `\` escapes the
+/// next character).
+fn split_unquoted(s: &str, sep: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, c) in s.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if quoted && c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            quoted = !quoted;
+        } else if c == sep && !quoted {
+            parts.push(&s[start..i]);
+            start = i + c.len_utf8();
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
 /// The longest hold-return business name the gateway passes on.
 pub const HOLD_RETURN_NAME_MAX: usize = 64;
 
@@ -772,6 +836,132 @@ mod tests {
     }
 
     use super::*;
+
+    fn cancel_with(headers: &str) -> String {
+        format!(
+            "CANCEL sip:100@10.0.0.2 SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.1;branch=z9hG4bKc\r\nCall-ID: c-1@pbx\r\nCSeq: 1 CANCEL\r\n{headers}Content-Length: 0\r\n\r\n"
+        )
+    }
+
+    #[test]
+    fn cancel_reason_call_completed_elsewhere() {
+        assert_eq!(
+            cancel_reason(&cancel_with(
+                "Reason: SIP;cause=200;text=\"Call completed elsewhere\"\r\n"
+            )),
+            Some(CANCEL_ANSWERED_ELSEWHERE)
+        );
+    }
+
+    #[test]
+    fn cancel_reason_returning_round_ended() {
+        assert_eq!(
+            cancel_reason(&cancel_with(
+                "Reason: SIP;cause=480;text=\"Returning call round ended\"\r\n"
+            )),
+            Some(CANCEL_ROUND_ENDED)
+        );
+    }
+
+    #[test]
+    fn cancel_reason_absent_is_none() {
+        assert_eq!(cancel_reason(&cancel_with("")), None);
+    }
+
+    #[test]
+    fn cancel_reason_matches_names_and_protocol_in_any_case() {
+        assert_eq!(
+            cancel_reason(&cancel_with("reason: sip ; CAUSE = 200\r\n")),
+            Some(CANCEL_ANSWERED_ELSEWHERE)
+        );
+        assert_eq!(
+            cancel_reason(&cancel_with("REASON:Sip;Cause=480\r\n")),
+            Some(CANCEL_ROUND_ENDED)
+        );
+    }
+
+    #[test]
+    fn cancel_reason_reads_the_cause_never_the_text() {
+        assert_eq!(
+            cancel_reason(&cancel_with("Reason: SIP;cause=200;text=\"Busy\"\r\n")),
+            Some(CANCEL_ANSWERED_ELSEWHERE)
+        );
+        assert_eq!(
+            cancel_reason(&cancel_with(
+                "Reason: SIP;cause=487;text=\"Call completed elsewhere\"\r\n"
+            )),
+            None
+        );
+        assert_eq!(
+            cancel_reason(&cancel_with(
+                "Reason: SIP;text=\"Call completed elsewhere\"\r\n"
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn cancel_reason_needs_an_integer_cause() {
+        assert_eq!(
+            cancel_reason(&cancel_with("Reason: SIP;cause=abc\r\n")),
+            None
+        );
+        assert_eq!(cancel_reason(&cancel_with("Reason: SIP;cause=\r\n")), None);
+        assert_eq!(
+            cancel_reason(&cancel_with("Reason: SIP;cause=200x\r\n")),
+            None
+        );
+    }
+
+    #[test]
+    fn cancel_reason_ignores_q850_and_prefers_sip() {
+        assert_eq!(
+            cancel_reason(&cancel_with("Reason: Q.850;cause=16\r\n")),
+            None
+        );
+        assert_eq!(
+            cancel_reason(&cancel_with(
+                "Reason: Q.850;cause=16;text=\"Normal call clearing\"\r\nReason: SIP;cause=200\r\n"
+            )),
+            Some(CANCEL_ANSWERED_ELSEWHERE)
+        );
+    }
+
+    #[test]
+    fn cancel_reason_reads_comma_separated_values() {
+        assert_eq!(
+            cancel_reason(&cancel_with(
+                "Reason: Q.850;cause=16;text=\"a, b\", SIP;cause=480\r\n"
+            )),
+            Some(CANCEL_ROUND_ENDED)
+        );
+    }
+
+    #[test]
+    fn cancel_reason_skips_separators_inside_quoted_text() {
+        assert_eq!(
+            cancel_reason(&cancel_with(
+                "Reason: SIP;text=\"x;cause=480, SIP;cause=480 \\\" more\";cause=200\r\n"
+            )),
+            Some(CANCEL_ANSWERED_ELSEWHERE)
+        );
+    }
+
+    #[test]
+    fn cancel_reason_first_sip_value_decides() {
+        assert_eq!(
+            cancel_reason(&cancel_with(
+                "Reason: SIP;cause=480\r\nReason: SIP;cause=200\r\n"
+            )),
+            Some(CANCEL_ROUND_ENDED)
+        );
+    }
+
+    #[test]
+    fn cancel_reason_in_the_body_is_not_read() {
+        let msg = "CANCEL sip:100@pbx SIP/2.0\r\nCall-ID: c-2@pbx\r\nContent-Length: 22\r\n\r\nReason: SIP;cause=200\r\n";
+        assert_eq!(cancel_reason(msg), None);
+    }
 
     #[test]
     fn a_hold_return_name_is_cleaned_and_capped() {

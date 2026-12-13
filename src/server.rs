@@ -1754,6 +1754,48 @@ Content-Length: 0\r\n\r\n";
         assert_eq!(body, r#"{"status":"unknown"}"#);
     }
 
+    /// The status of a call the PBX cancelled with `extra` headers.
+    async fn status_after_cancel(extra: &str) -> serde_json::Value {
+        let app = test_app(Some(ISSUER_KEY)).await;
+        app.add_device("bob-dev", "bob", true).await;
+        let (pbx, token) = pending_call_for(&app, "bob-dev").await;
+        app.handoff.cancel_pending_with("in-call-1", extra).await;
+        drop(pbx);
+        let (_, body) = app
+            .call(Method::GET, &format!("/v1/calls/{token}/status"), "bob")
+            .await;
+        serde_json::from_str(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_call_answered_elsewhere_reports_why_it_was_cancelled() {
+        let json =
+            status_after_cancel("Reason: SIP;cause=200;text=\"Call completed elsewhere\"\r\n")
+                .await;
+        assert_eq!(json["status"], "ended");
+        assert_eq!(json["reason"], "cancelled");
+        assert_eq!(json["cancel_reason"], "answered_elsewhere");
+    }
+
+    #[tokio::test]
+    async fn a_returning_round_that_ended_reports_why_it_was_cancelled() {
+        let json = status_after_cancel(
+            "Reason: Q.850;cause=16, SIP;cause=480;text=\"Returning call round ended\"\r\n",
+        )
+        .await;
+        assert_eq!(json["reason"], "cancelled");
+        assert_eq!(json["cancel_reason"], "round_ended");
+    }
+
+    #[tokio::test]
+    async fn a_cancel_with_no_reason_reports_none() {
+        let json = status_after_cancel("").await;
+        assert_eq!(json["reason"], "cancelled");
+        assert!(json.get("cancel_reason").is_none());
+        let json = status_after_cancel("Reason: Q.850;cause=16\r\n").await;
+        assert!(json.get("cancel_reason").is_none());
+    }
+
     #[tokio::test]
     async fn blind_transfer_of_an_outgoing_call_refers_its_uac_dialog() {
         let app = test_app(Some(ISSUER_KEY)).await;

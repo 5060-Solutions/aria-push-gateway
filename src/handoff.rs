@@ -1150,6 +1150,13 @@ pub struct EndedCallInfo {
     /// dialog ended (the PBX hangs up right after its REFER).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub originate_refer: Option<message::Originate>,
+    /// With `"reason": "cancelled"`: why the PBX cancelled the ringing call,
+    /// from the CANCEL's `Reason` (RFC 3326). `answered_elsewhere` (another
+    /// device or leg answered: not a missed call) or `round_ended` (a round
+    /// of a call coming back timed out; it rings again). Omitted when the
+    /// CANCEL gave neither (the caller gave up: a missed call).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<&'static str>,
 }
 
 /// Header on a PBX BYE that releases a device into "Hold for me".
@@ -1688,9 +1695,16 @@ impl HandoffManager {
         if let Some(token) = token {
             let call = pending.remove(&token).expect("found above");
             drop(pending);
-            tracing::info!(call_id = %call_id, token = %token, "Pending call cancelled");
+            let cancel_reason = message::cancel_reason(cancel);
+            tracing::info!(
+                call_id = %call_id,
+                token = %token,
+                cancel_reason = cancel_reason.unwrap_or("none"),
+                "Pending call cancelled"
+            );
 
-            // Record as ended so mobile app can detect cancellation
+            // Record as ended so mobile app can detect cancellation, and why:
+            // a call answered elsewhere is not a missed call.
             self.ended_calls.write().await.insert(
                 token,
                 EndedCallInfo {
@@ -1698,6 +1712,7 @@ impl HandoffManager {
                     ended_at: chrono::Utc::now(),
                     owner: CallOwner::Device(call.device_id),
                     originate_refer: None,
+                    cancel_reason,
                 },
             );
             return CancelOutcome::Cancelled {
@@ -1954,6 +1969,7 @@ impl HandoffManager {
                         ended_at: chrono::Utc::now(),
                         owner: call.owner.clone(),
                         originate_refer: call.originate_refer().clone(),
+                        cancel_reason: None,
                     },
                 );
             }
@@ -1980,6 +1996,13 @@ impl HandoffManager {
     /// Simulate the PBX cancelling the ringing call `call_id` (tests only).
     #[cfg(test)]
     pub async fn cancel_pending(&self, call_id: &str) -> CancelOutcome {
+        self.cancel_pending_with(call_id, "").await
+    }
+
+    /// As [`Self::cancel_pending`], with `extra` header lines (each ending
+    /// in CRLF) on the CANCEL, such as a `Reason` (tests only).
+    #[cfg(test)]
+    pub async fn cancel_pending_with(&self, call_id: &str, extra: &str) -> CancelOutcome {
         let found = self
             .pending
             .read()
@@ -1988,7 +2011,11 @@ impl HandoffManager {
             .find(|c| c.call_id == call_id)
             .map(|c| (message::build_cancel(&c.invite_raw), c.socket.clone()));
         match found {
-            Some((Some(cancel), socket)) => self.handle_cancel(&cancel, &socket).await,
+            Some((Some(cancel), socket)) => {
+                let cancel =
+                    cancel.replacen("Content-Length:", &format!("{extra}Content-Length:"), 1);
+                self.handle_cancel(&cancel, &socket).await
+            }
             _ => CancelOutcome::Unknown,
         }
     }
@@ -2101,6 +2128,7 @@ impl HandoffManager {
                             ended_at: chrono::Utc::now(),
                             owner: call.owner.clone(),
                             originate_refer: call.originate_refer().clone(),
+                            cancel_reason: None,
                         },
                     );
                 }
