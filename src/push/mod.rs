@@ -187,6 +187,10 @@ struct ApnsPayload {
     /// Who is back (the business name from `X-Aria-Hold-Return-Name`).
     #[serde(rename = "holdReturnName", skip_serializing_if = "Option::is_none")]
     hold_return_name: Option<String>,
+    /// The PBX's `X-Aria-Returning` value (`move`): the PBX is ringing the
+    /// user's call back to them, here after a move that failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    returning: Option<String>,
     /// The PBX's `X-Aria-Originate` id: the app is asked to place a call.
     #[serde(rename = "originateId", skip_serializing_if = "Option::is_none")]
     originate_id: Option<String>,
@@ -208,6 +212,9 @@ pub struct IncomingCallExtras {
     pub hold_return_id: Option<String>,
     /// `X-Aria-Hold-Return-Name`, cleaned and capped.
     pub hold_return_name: Option<String>,
+    /// `X-Aria-Returning`: the PBX is ringing the user's own call back to
+    /// them (`move` after a failed move), cleaned and capped.
+    pub returning: Option<String>,
     /// `X-Aria-Originate`: the PBX asks the device to place a call to a
     /// number. Parsed strictly; an INVITE with a malformed one has none.
     pub originate: Option<message::Originate>,
@@ -235,6 +242,9 @@ impl IncomingCallExtras {
             hold_return_name: message::extract_header(raw, "X-Aria-Hold-Return-Name")
                 .map(|n| message::clean_header_text(&n, message::HOLD_RETURN_NAME_MAX))
                 .filter(|n| !n.is_empty()),
+            returning: message::extract_header(raw, "X-Aria-Returning")
+                .map(|v| message::clean_header_text(&v, message::RETURNING_MAX))
+                .filter(|v| !v.is_empty()),
             originate: message::parse_originate(raw),
             caller_verification: message::parse_caller_verification(raw),
         }
@@ -863,6 +873,7 @@ fn apns_payload(
         move_from: extras.move_id.as_ref().map(|_| display.to_string()),
         hold_return_id: extras.hold_return_id.clone(),
         hold_return_name: extras.hold_return_name.clone(),
+        returning: extras.returning.clone(),
         originate_id: extras.originate.as_ref().map(|o| o.id.clone()),
         originate_to: extras.originate.as_ref().map(|o| o.to.clone()),
         caller_verification: extras.caller_verification,
@@ -892,6 +903,9 @@ fn fcm_data(
     }
     if let Some(name) = &extras.hold_return_name {
         data.insert("holdReturnName".into(), name.as_str().into());
+    }
+    if let Some(r) = &extras.returning {
+        data.insert("returning".into(), r.as_str().into());
     }
     if let Some(o) = &extras.originate {
         data.insert("originateId".into(), o.id.as_str().into());
@@ -1319,6 +1333,50 @@ mod tests {
             (e.move_id.as_deref(), e.hold_return_id.as_deref()),
             (Some("m-1"), Some("hw-1"))
         );
+    }
+
+    #[test]
+    fn the_returning_header_is_read_in_any_case_and_dropped_when_empty() {
+        let present = IncomingCallExtras::from_invite(
+            "INVITE sip:a@b SIP/2.0\r\nX-Aria-Returning: move\r\n\r\n",
+        );
+        assert_eq!(present.returning.as_deref(), Some("move"));
+        let lower = IncomingCallExtras::from_invite(
+            "INVITE sip:a@b SIP/2.0\r\nx-aria-returning: move\r\n\r\n",
+        );
+        assert_eq!(lower.returning.as_deref(), Some("move"));
+        let empty =
+            IncomingCallExtras::from_invite("INVITE sip:a@b SIP/2.0\r\nX-Aria-Returning: \r\n\r\n");
+        assert!(empty.returning.is_none());
+        let absent = IncomingCallExtras::from_invite("INVITE sip:a@b SIP/2.0\r\n\r\n");
+        assert!(absent.returning.is_none());
+        let dirty = IncomingCallExtras::from_invite(&format!(
+            "INVITE sip:a@b SIP/2.0\r\nX-Aria-Returning: <move>\"{}\r\n\r\n",
+            "x".repeat(100)
+        ));
+        let dirty = dirty.returning.expect("kept");
+        assert!(dirty.starts_with("move"));
+        assert_eq!(dirty.chars().count(), message::RETURNING_MAX);
+    }
+
+    #[test]
+    fn push_payloads_carry_returning_only_for_a_returning_call() {
+        let extras = IncomingCallExtras {
+            returning: Some("move".into()),
+            ..Default::default()
+        };
+        let apns =
+            serde_json::to_value(apns_payload("t", "+15551230000@pbx", Some("Ann"), &extras))
+                .unwrap();
+        assert_eq!(apns["returning"], "move");
+        assert_eq!(apns["callerName"], "Ann");
+        assert!(apns.get("moveId").is_none());
+        let fcm = fcm_data("t", "+15551230000@pbx", Some("Ann"), &extras);
+        assert_eq!(fcm["returning"], "move");
+        let plain = IncomingCallExtras::default();
+        let apns = serde_json::to_value(apns_payload("t", "2000@pbx", None, &plain)).unwrap();
+        assert!(apns.get("returning").is_none());
+        assert!(!fcm_data("t", "2000@pbx", None, &plain).contains_key("returning"));
     }
 
     #[test]

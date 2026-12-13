@@ -1532,6 +1532,7 @@ impl HandoffManager {
             x_aria_move: extras.move_id,
             x_aria_hold_return: extras.hold_return_id,
             x_aria_hold_return_name: extras.hold_return_name,
+            x_aria_returning: extras.returning,
             x_aria_originate: extras.originate,
             x_aria_caller_verification: extras.caller_verification,
         })
@@ -2914,6 +2915,10 @@ pub struct CallOffer {
     pub x_aria_hold_return: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x_aria_hold_return_name: Option<String>,
+    /// The INVITE's `X-Aria-Returning` value (`move`) when the PBX is ringing
+    /// the user's own call back to them after a failed move. Omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x_aria_returning: Option<String>,
     /// The INVITE's `X-Aria-Originate` when the PBX asks the app to place a
     /// call: `{"id": <uuid>, "to": <destination>}`. Omitted otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -318,6 +318,22 @@ The PBX sends `"category": "HOLD_WAIT"` on hold-wait alerts (see
 `/v1/notify`); the gateway puts it in `aps.category` on iOS and leaves FCM
 unchanged.
 
+## A call coming back
+
+When a call move fails and the old device is already gone, the PBX rings the
+call back to all of the user's devices with a new INVITE carrying
+`X-Aria-Returning: move`. The caller on that INVITE is the far party. An
+emergency call is rung again every 30 seconds until it is answered, so a
+device can see several returning INVITEs for the same call. The gateway passes
+the value on (cleaned, cut to 32 characters) only when the header is present
+and not empty:
+
+- VoIP push (APNs body, FCM `data`): `returning`.
+- `GET /v1/calls/{token}` (the call offer): `x_aria_returning`, omitted
+  otherwise.
+
+Apps that do not know the field ignore it and ring the call as usual.
+
 ## Deploying
 
 Production is deployed from a workstation; GitHub Actions does not run on merges
