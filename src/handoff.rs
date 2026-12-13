@@ -1150,7 +1150,7 @@ pub struct EndedCallInfo {
     /// dialog ended (the PBX hangs up right after its REFER).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub originate_refer: Option<message::Originate>,
-    /// With `"reason": "cancelled"`: why the PBX cancelled the ringing call,
+    /// With `"reason": "cancelled"`: why the PBX canceled the ringing call,
     /// from the CANCEL's `Reason` (RFC 3326). `answered_elsewhere` (another
     /// device or leg answered: not a missed call) or `round_ended` (a round
     /// of a call coming back timed out; it rings again). Omitted when the
@@ -2012,6 +2012,10 @@ impl HandoffManager {
             .map(|c| (message::build_cancel(&c.invite_raw), c.socket.clone()));
         match found {
             Some((Some(cancel), socket)) => {
+                assert!(
+                    cancel.contains("Content-Length:"),
+                    "nowhere to add {extra:?}"
+                );
                 let cancel =
                     cancel.replacen("Content-Length:", &format!("{extra}Content-Length:"), 1);
                 self.handle_cancel(&cancel, &socket).await

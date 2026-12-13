@@ -83,7 +83,7 @@ pub const CANCEL_ANSWERED_ELSEWHERE: &str = "answered_elsewhere";
 /// carried `Reason: SIP;cause=480`.
 pub const CANCEL_ROUND_ENDED: &str = "round_ended";
 
-/// Why the PBX CANCELled a ringing call, from the CANCEL's `Reason` headers
+/// Why the PBX sent CANCEL for a ringing call, from the CANCEL's `Reason` headers
 /// (RFC 3326), for the app: [`CANCEL_ANSWERED_ELSEWHERE`] for `SIP` cause
 /// 200, [`CANCEL_ROUND_ENDED`] for cause 480, `None` for anything else or no
 /// reason (the caller gave up: a missed call).
@@ -106,7 +106,11 @@ pub fn cancel_reason(msg: &str) -> Option<&'static str> {
                 if !name.trim().eq_ignore_ascii_case("cause") {
                     return None;
                 }
-                v.trim().parse::<u16>().ok()
+                let v = v.trim();
+                v.bytes()
+                    .all(|b| b.is_ascii_digit())
+                    .then(|| v.parse::<u16>().ok())
+                    .flatten()
             })
         })?;
     match cause {
@@ -909,6 +913,10 @@ mod tests {
         assert_eq!(cancel_reason(&cancel_with("Reason: SIP;cause=\r\n")), None);
         assert_eq!(
             cancel_reason(&cancel_with("Reason: SIP;cause=200x\r\n")),
+            None
+        );
+        assert_eq!(
+            cancel_reason(&cancel_with("Reason: SIP;cause=+200\r\n")),
             None
         );
     }

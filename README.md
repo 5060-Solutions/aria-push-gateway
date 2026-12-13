@@ -228,7 +228,7 @@ then reports `{"status": "ended", "reason": "moved"}`, so the app can say the
 call moved to another device rather than that the far end hung up. Any other
 `X-Aria-Ended` value is ignored.
 
-## Cancelled calls: answered elsewhere
+## Canceled calls: answered elsewhere
 
 The PBX rings a call on every device that should ring and CANCELs the rest
 once one answers. Its CANCEL says why, in an RFC 3326 `Reason` header, and the
@@ -244,6 +244,9 @@ gateway passes the cause on in call status (`GET /v1/calls/{token}/status`) as
 Only the cause number of the first `SIP` value counts (the protocol in any
 case, every `Reason` header and comma-separated value read, `Q.850` ignored);
 the quoted text never does. The field is additive: older apps ignore it.
+Once the call is canceled, `GET /v1/calls/{token}` answers `404`; the reason
+is only in `/status`. If the app's answer crosses a `cause=200` CANCEL, the
+answer wins and the PBX's BYE then reads `bye_from_remote`.
 
 To pull a call to this device, the app places a call (`POST /v1/calls`) with
 `"pull": "<call id>"`; see [Pull a call](#pull-a-call).
@@ -531,7 +534,7 @@ alert (iOS without an `alert_token`). `200` whatever the counts.
 | `POST` | `/v1/calls/{token}/hangup` | Hang up active call (sends BYE to PBX) |
 | `POST` | `/v1/calls/{token}/transfer` | Blind- or attended-transfer an active call (sends REFER to PBX) |
 | `POST` | `/v1/calls/{token}/media` | Move an answered call's media to the phone's new address (re-INVITE; see below) |
-| `GET` | `/v1/calls/{token}/status` | Poll call state: `pending`, `active`, `ended` (with `reason`, e.g. `bye_from_remote`, `transferred`, `held_for_you`, `moved`, `cancelled`; a cancelled call may add `cancel_reason`, see [Cancelled calls](#cancelled-calls-answered-elsewhere)) or `unknown` |
+| `GET` | `/v1/calls/{token}/status` | Poll call state: `pending`, `active`, `ended` (with `reason`, e.g. `bye_from_remote`, `transferred`, `held_for_you`, `moved`, `cancelled`; a canceled call may add `cancel_reason`, see [Canceled calls](#canceled-calls-answered-elsewhere)) or `unknown` |
 
 Offer, accept, reject, hangup and transfer answer `404` when the token is
 unknown, has expired, or belongs to another user's call. `/status` answers
