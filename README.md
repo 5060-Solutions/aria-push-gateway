@@ -228,7 +228,7 @@ then reports `{"status": "ended", "reason": "moved"}`, so the app can say the
 call moved to another device rather than that the far end hung up. If the new
 device sends no RTP within about 4 s of answering a move or pull, the PBX hangs
 that call up with `X-Aria-Ended: no_media` (case-insensitive) and status reports
-`{"status": "ended", "reason": "no_media"}`; the call stays on the old device.
+`{"status": "ended", "reason": "no_media"}`; the call goes back to the old device, or rings the person's devices again if the old one is gone.
 Hold for me (`X-Aria-Hold-Wait`) still takes precedence over both. Any other
 `X-Aria-Ended` value is ignored.
 
