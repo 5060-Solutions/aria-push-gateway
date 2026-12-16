@@ -22,6 +22,7 @@ tower-http = { version = "0.7", features = ["cors", "trace"] }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
 
 # Shared SIP protocol utilities
 sip-5060 = { git = "https://github.com/5060-Solutions/5060-sip.git" }

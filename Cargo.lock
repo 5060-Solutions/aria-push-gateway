@@ -106,6 +106,7 @@ dependencies = [
  "subtle",
  "tokio",
  "tokio-rustls",
+ "tokio-stream",
  "toml",
  "tower",
  "tower-http 0.7.1",

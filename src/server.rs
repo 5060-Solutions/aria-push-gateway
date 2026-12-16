@@ -807,8 +807,17 @@ struct MakeCallResponse {
 async fn make_call(
     State(state): State<AppState>,
     auth: AuthUser,
+    headers: axum::http::HeaderMap,
     body: Result<Json<MakeCallRequest>, JsonRejection>,
-) -> Result<Json<MakeCallResponse>, ApiError> {
+) -> Result<Response, ApiError> {
+    let streaming = headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|accept| {
+            accept
+                .split(',')
+                .any(|v| v.trim().eq_ignore_ascii_case("application/x-ndjson"))
+        });
     let Json(mut req) = body.map_err(|_| ApiError::from(StatusCode::BAD_REQUEST))?;
     // An empty pull is no pull.
     req.pull = req.pull.filter(|p| !p.is_empty());
@@ -843,39 +852,94 @@ async fn make_call(
     let destination = validate::destination_uri(&req.destination_uri, &device.sip_domain)
         .ok_or_else(|| ApiError::coded(StatusCode::BAD_REQUEST, "invalid_destination"))?;
 
-    let (call_token, sdp_answer) = state
-        .sip_proxy
-        .originate_call(
-            &destination,
-            &req.sdp_offer,
-            &device.sip_config(),
-            &auth.user_id,
-            OriginateOptions {
-                client_ref: req.client_ref.as_deref(),
-                pull: req.pull.as_deref(),
-            },
-            state.handoff.clone(),
-        )
-        .await
-        .map_err(|e| match e.downcast_ref::<OriginateRefusal>() {
-            Some(OriginateRefusal::Cancelled) => ApiError::coded(StatusCode::CONFLICT, "cancelled"),
-            Some(OriginateRefusal::ClientRefInUse) => {
-                ApiError::coded(StatusCode::CONFLICT, "client_ref_in_use")
-            }
-            Some(OriginateRefusal::Rejected(sip_status)) => {
-                tracing::warn!(sip_status, "Outgoing call rejected by the PBX");
-                ApiError::pbx_rejected("call_failed", *sip_status)
-            }
-            None => {
-                tracing::error!("Outgoing call failed: {}", e);
-                ApiError::from(StatusCode::BAD_GATEWAY)
-            }
-        })?;
+    let originate = move |progress: Option<
+        tokio::sync::mpsc::Sender<crate::sip::outgoing::Provisional>,
+    >| async move {
+        let (call_token, sdp_answer) = state
+            .sip_proxy
+            .originate_call(
+                &destination,
+                &req.sdp_offer,
+                &device.sip_config(),
+                &auth.user_id,
+                OriginateOptions {
+                    client_ref: req.client_ref.as_deref(),
+                    pull: req.pull.as_deref(),
+                    progress: progress.as_ref(),
+                },
+                state.handoff.clone(),
+            )
+            .await
+            .map_err(|e| match e.downcast_ref::<OriginateRefusal>() {
+                Some(OriginateRefusal::Cancelled) => {
+                    ApiError::coded(StatusCode::CONFLICT, "cancelled")
+                }
+                Some(OriginateRefusal::ClientRefInUse) => {
+                    ApiError::coded(StatusCode::CONFLICT, "client_ref_in_use")
+                }
+                Some(OriginateRefusal::Rejected(sip_status)) => {
+                    tracing::warn!(sip_status, "Outgoing call rejected by the PBX");
+                    ApiError::pbx_rejected("call_failed", *sip_status)
+                }
+                None => {
+                    tracing::error!("Outgoing call failed: {}", e);
+                    ApiError::from(StatusCode::BAD_GATEWAY)
+                }
+            })?;
 
-    Ok(Json(MakeCallResponse {
-        call_token,
-        sdp_answer,
-    }))
+        Ok(Json(MakeCallResponse {
+            call_token,
+            sdp_answer,
+        }))
+    };
+    if !streaming {
+        return originate(None).await.map(IntoResponse::into_response);
+    }
+
+    // Each response body owns its INVITE. Closing the HTTP stream drops the
+    // oneshot receiver, so the same cancellation logic as a normal POST runs.
+    let (updates, mut pending) = tokio::sync::mpsc::channel(4);
+    let (sender, receiver) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(async move {
+        let result = originate(Some(updates));
+        tokio::pin!(result);
+        loop {
+            let (event, done) = tokio::select! {
+                biased;
+                () = sender.closed() => return,
+                answer = &mut result => {
+                    let event = match answer {
+                        Ok(Json(answer)) => serde_json::json!({
+                            "event":"answered", "call_token":answer.call_token,
+                            "sdp_answer":answer.sdp_answer,
+                        }),
+                        Err(error) => serde_json::json!({
+                            "event":"failed", "http_status":error.status.as_u16(),
+                            "error":error.code, "sip_status":error.sip_status,
+                        }),
+                    };
+                    (event, true)
+                }
+                Some(progress) = pending.recv() => (serde_json::json!({
+                    "event":"progress", "sip_status":progress.status, "sdp":progress.sdp,
+                }), false),
+            };
+            let line = Ok::<_, std::convert::Infallible>(format!("{event}\n"));
+            if sender.send(line).await.is_err() || done {
+                return;
+            }
+        }
+    });
+    let stream = tokio_stream::wrappers::ReceiverStream::new(receiver);
+    Ok((
+        [
+            ("content-type", "application/x-ndjson"),
+            ("cache-control", "no-store, no-transform"),
+            ("x-accel-buffering", "no"),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response())
 }
 
 #[derive(Deserialize)]
@@ -2552,6 +2616,149 @@ Content-Length: 0\r\n\r\n";
                 .expect("timed out waiting for SIP message")
                 .unwrap();
         (String::from_utf8(buf[..len].to_vec()).unwrap(), from)
+    }
+
+    async fn progress_call() -> (
+        tokio::net::UdpSocket,
+        std::net::SocketAddr,
+        String,
+        axum::body::BodyDataStream,
+    ) {
+        let app = test_app(Some(ISSUER_KEY)).await;
+        let pbx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        add_sip_device(
+            &app,
+            "bob-dev",
+            "bob",
+            pbx.local_addr().unwrap().port(),
+            true,
+        )
+        .await;
+        let mut req = post_as(
+            "bob",
+            "/v1/calls",
+            &make_call_body(serde_json::json!({"client_ref":"progress"})),
+        );
+        req.headers_mut().insert(
+            header::ACCEPT,
+            "application/x-ndjson, application/json".parse().unwrap(),
+        );
+        let response = app.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "application/x-ndjson"
+        );
+        assert!(response.headers()[header::CACHE_CONTROL]
+            .to_str()
+            .unwrap()
+            .contains("no-store"));
+        let (invite, gw) = recv_from(&pbx).await;
+        assert!(invite.starts_with("INVITE "));
+        (pbx, gw, invite, response.into_body().into_data_stream())
+    }
+
+    async fn next_line(stream: &mut axum::body::BodyDataStream) -> serde_json::Value {
+        use tokio_stream::StreamExt;
+        let line = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
+            .await
+            .expect("progress stalled")
+            .unwrap()
+            .unwrap();
+        assert_eq!(line.last(), Some(&b'\n'));
+        serde_json::from_slice(&line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn progress_stream_tracks_real_invite_and_deduplicates_retransmissions() {
+        use tokio_stream::StreamExt;
+        let (pbx, gw, invite, mut stream) = progress_call().await;
+        let wrong = invite.replace(
+            &crate::sip::message::extract_header(&invite, "Call-ID").unwrap(),
+            "another-dialog",
+        );
+        for (request, code) in [
+            (&invite, "100 Trying"),
+            (&wrong, "183 Session Progress"),
+            (&invite, "180 Ringing"),
+            (&invite, "180 Ringing"),
+        ] {
+            pbx.send_to(pbx_reply(request, code, "", "").as_bytes(), gw)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            next_line(&mut stream).await,
+            serde_json::json!({"event":"progress","sip_status":180,"sdp":null})
+        );
+        let sdp = "v=0\r\nc=IN IP4 127.0.0.1\r\nm=audio 41000 RTP/AVP 0\r\n";
+        for (code, status) in [("183 Session Progress", 183), ("180 Ringing", 180)] {
+            pbx.send_to(
+                pbx_reply(&invite, code, "Content-Type: application/sdp\r\n", sdp).as_bytes(),
+                gw,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                next_line(&mut stream).await,
+                serde_json::json!({"event":"progress","sip_status":status,"sdp":sdp})
+            );
+        }
+        pbx.send_to(
+            pbx_reply(&invite, "200 OK", "Content-Type: application/sdp\r\n", sdp).as_bytes(),
+            gw,
+        )
+        .await
+        .unwrap();
+        let answer = next_line(&mut stream).await;
+        assert_eq!(answer["event"], "answered");
+        assert_eq!(answer["sdp_answer"], sdp);
+        assert!(!answer["call_token"].as_str().unwrap().is_empty());
+        assert!(recv_from(&pbx).await.0.starts_with("ACK "));
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn progress_stream_carries_refusals_without_a_false_ring() {
+        let (pbx, gw, invite, mut stream) = progress_call().await;
+        pbx.send_to(
+            pbx_reply(&invite, "488 Not Acceptable Here", "", "").as_bytes(),
+            gw,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            next_line(&mut stream).await,
+            serde_json::json!({
+                "event":"failed","http_status":502,"error":"media_not_acceptable","sip_status":488
+            })
+        );
+        assert!(recv_from(&pbx).await.0.starts_with("ACK "));
+    }
+
+    #[tokio::test]
+    async fn dropping_progress_http_cancels_the_pending_invite() {
+        let (pbx, gw, invite, mut stream) = progress_call().await;
+        pbx.send_to(
+            pbx_reply(&invite, "183 Session Progress", "", "").as_bytes(),
+            gw,
+        )
+        .await
+        .unwrap();
+        assert_eq!(next_line(&mut stream).await["sip_status"], 183);
+        drop(stream);
+        let (cancel, _) = recv_from(&pbx).await;
+        assert!(cancel.starts_with("CANCEL "));
+        pbx.send_to(pbx_reply(&cancel, "200 OK", "", "").as_bytes(), gw)
+            .await
+            .unwrap();
+        pbx.send_to(
+            pbx_reply(&invite, "487 Request Terminated", "", "").as_bytes(),
+            gw,
+        )
+        .await
+        .unwrap();
+        assert!(recv_from(&pbx).await.0.starts_with("ACK "));
     }
 
     #[tokio::test]

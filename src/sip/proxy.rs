@@ -331,6 +331,8 @@ pub struct OriginateOptions<'a> {
     /// The call to pull to this device: sent as [`PULL_HEADER`]. Must pass
     /// [`is_valid_pull`].
     pub pull: Option<&'a str>,
+    /// Optional delivery of 180/183 progress for this transaction only.
+    pub progress: Option<&'a tokio::sync::mpsc::Sender<super::outgoing::Provisional>>,
 }
 
 /// Manages all proxy registrations.
@@ -1548,7 +1550,11 @@ impl SipProxyManager {
         options: OriginateOptions<'_>,
         handoff: Arc<HandoffManager>,
     ) -> anyhow::Result<(String, String)> {
-        let OriginateOptions { client_ref, pull } = options;
+        let OriginateOptions {
+            client_ref,
+            pull,
+            progress,
+        } = options;
         anyhow::ensure!(pull.is_none_or(is_valid_pull), "invalid pull call id");
         // Track the INVITE under its client_ref first, so a cancel works from
         // the moment the request is accepted. The slot is removed on every
@@ -1621,6 +1627,7 @@ impl SipProxyManager {
             from_tag: message::generate_tag(),
             sdp_offer: sdp_offer.to_string(),
             pull: pull.map(str::to_string),
+            progress: progress.cloned(),
             owner_user_id: owner_user_id.to_string(),
             handoff,
             ring_timeout: self.ring_timeout,
