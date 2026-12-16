@@ -586,10 +586,25 @@ registrar, port and display name. Older clients also send `sip_password`,
 `sip_registrar`, `sip_transport`, `sip_port`, `sip_auth_username` and
 `sip_display_name`. Those fields are still accepted but ignored.
 
-`POST /v1/calls` blocks until the call is answered or fails. To be able to
+By default, `POST /v1/calls` blocks until the call is answered or fails. To be able to
 cancel it while it rings, include an optional `"client_ref"` (1–64 characters
 of `A-Z a-z 0-9 _ -`). The gateway tracks the pending INVITE under the caller
 and that ref until a final response arrives.
+
+#### Follow an outgoing call before answer
+
+To receive provisional SIP responses on the same authenticated request, send `Accept: application/x-ndjson, application/json`. Check the response type first. A gateway that returns `application/json` keeps the original final-answer contract. Never send a second INVITE to obtain progress.
+
+A streamed response uses `application/x-ndjson`. Read one JSON object per newline across arbitrary HTTP chunk boundaries. Validate the request, credentials and destination as usual. Those failures still use ordinary HTTP error responses. Once streaming starts, the HTTP status means the stream opened. Only an `answered` event connects the call.
+
+| Event | Meaning |
+| --- | --- |
+| `{"event":"progress","sip_status":180,"sdp":null}` | The far end is ringing. A 183 without SDP also permits local ringback. |
+| `{"event":"progress","sip_status":183,"sdp":"…"}` | An SDP body on 180 or 183 can start receive-only early media. Keep the microphone off. |
+| `{"event":"answered","call_token":"…","sdp_answer":"…"}` | Final answer. Retarget if the selected branch changed. |
+| `{"event":"failed","http_status":502,"error":"call_failed","sip_status":486}` | Final refusal. Error fields follow the JSON endpoint. Missing SIP information is null. |
+
+100 Trying is silent. The gateway suppresses duplicate provisional responses. A dropped stream cancels a pending INVITE. The existing `client_ref` cancellation endpoint also works. A truncated response gives no permission to retry a possibly delivered call. Keep response buffering off in reverse proxies. Keep the stream private and out of logs and caches because SDP can carry media keys.
 
 #### Pull a call
 

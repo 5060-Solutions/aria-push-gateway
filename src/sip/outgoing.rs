@@ -34,6 +34,36 @@ pub const RING_TIMEOUT: Duration = Duration::from_secs(30);
 /// Result handed back to the HTTP request.
 pub type Outcome = anyhow::Result<(String, String)>;
 
+/// Only a change to ringing or in-band progress reaches the caller.
+/// Contains SDP key material. Never derive Debug or log this value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Provisional {
+    pub status: u16,
+    pub sdp: Option<String>,
+}
+
+impl Provisional {
+    fn from_response(status: u16, message: &str) -> Option<Self> {
+        if !matches!(status, 180 | 183) {
+            return None;
+        }
+        let is_sdp = message::extract_header(message, "Content-Type").is_none_or(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/sdp")
+        });
+        let sdp = message
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body)
+            .filter(|body| is_sdp && body.trim_start().starts_with("v=0"))
+            .map(str::to_owned);
+        Some(Self { status, sdp })
+    }
+}
+
 /// Everything the INVITE transaction needs.
 pub struct OutgoingInvite {
     pub socket: Arc<crate::sip::transport::SipSocket>,
@@ -50,6 +80,7 @@ pub struct OutgoingInvite {
     pub owner_user_id: String,
     pub handoff: Arc<HandoffManager>,
     pub ring_timeout: Duration,
+    pub progress: Option<tokio::sync::mpsc::Sender<Provisional>>,
     /// Who may answer: the server's resolved IPs plus the allowlist.
     pub sources: SourcePolicy,
 }
@@ -157,6 +188,7 @@ impl OutgoingInvite {
         let mut retx_interval = T1;
         let mut retx_at = Instant::now() + retx_interval;
         let mut provisional = false;
+        let mut last_progress = None;
 
         let mut cancel_armed = slot.is_some();
         let mut cancel_wanted = false;
@@ -280,6 +312,9 @@ impl OutgoingInvite {
             let Some(status) = message::parse_status_code(text) else {
                 continue;
             };
+            if message::extract_header(text, "Call-ID").as_deref() != Some(self.call_id.as_str()) {
+                continue;
+            }
             match message::extract_cseq_method(text).as_deref() {
                 Some("INVITE") => {}
                 Some("CANCEL") => {
@@ -297,6 +332,19 @@ impl OutgoingInvite {
 
             match status {
                 100..=199 => {
+                    // Do not block the SIP timers, CANCEL or final answer on a slow
+                    // HTTP reader. Retransmissions do not restart ringback.
+                    if !cancel_wanted {
+                        if let (Some(tx), Some(update)) =
+                            (&self.progress, Provisional::from_response(status, text))
+                        {
+                            if last_progress.as_ref() != Some(&update)
+                                && tx.try_send(update.clone()).is_ok()
+                            {
+                                last_progress = Some(update);
+                            }
+                        }
+                    }
                     provisional = true;
                     timer_b = Instant::now() + TIMEOUT.max(self.ring_timeout) * 4;
                 }
@@ -383,6 +431,7 @@ impl OutgoingInvite {
                             let _ = self.send(&invite).await;
                             tracing::debug!(call_id = %self.call_id, "Re-sent INVITE with credentials");
                             provisional = false;
+                            last_progress = None;
                             timer_b = Instant::now() + TIMEOUT;
                             retx_interval = T1;
                             retx_at = Instant::now() + retx_interval;
