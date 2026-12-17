@@ -931,6 +931,8 @@ pub(crate) fn test_device(id: &str, platform: &str) -> DeviceRecord {
         bundle_id: None,
         alert_token: None,
         originate: false,
+        device_model: None,
+        app_version: None,
         sip_username: "1001".into(),
         sip_password: "pw".into(),
         sip_domain: "pbx.example.com".into(),

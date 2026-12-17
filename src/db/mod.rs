@@ -24,6 +24,11 @@ pub struct DeviceRecord {
     /// The app can place a call itself when the PBX asks (`originate` at
     /// registration). Its REGISTER Contact then carries `+aria-refer`.
     pub originate: bool,
+    /// The device's model as the app reported it ("Pixel 8 Pro"); validated by
+    /// `validate::is_valid_device_label`. `None` for an app that has not sent one.
+    pub device_model: Option<String>,
+    /// The app's version as the app reported it ("1.4.2"); same validation.
+    pub app_version: Option<String>,
 
     // SIP credentials (encrypted at rest in production)
     pub sip_username: String,
@@ -53,6 +58,8 @@ impl DeviceRecord {
             auth_username: self.sip_auth_username.clone(),
             display_name: self.sip_display_name.clone(),
             platform: self.platform.clone(),
+            device_model: self.device_model.clone(),
+            app_version: self.app_version.clone(),
             originate: self.originate,
         }
     }
@@ -198,6 +205,30 @@ impl Database {
             tx.commit().await?;
         }
 
+        // Added with the device model in the REGISTER's User-Agent; after the
+        // rebuild above so it covers a rebuilt table as well. An existing row
+        // has none until its app registers again.
+        for (column, alter) in [
+            (
+                "device_model",
+                "ALTER TABLE devices ADD COLUMN device_model TEXT",
+            ),
+            (
+                "app_version",
+                "ALTER TABLE devices ADD COLUMN app_version TEXT",
+            ),
+        ] {
+            let present: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pragma_table_info('devices') WHERE name = ?",
+            )
+            .bind(column)
+            .fetch_one(pool)
+            .await?;
+            if present == 0 {
+                sqlx::query(alter).execute(pool).await?;
+            }
+        }
+
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_devices_user_id ON devices(user_id)")
             .execute(pool)
             .await?;
@@ -212,8 +243,8 @@ impl Database {
                 id, user_id, platform, push_token, bundle_id, alert_token, originate,
                 sip_username, sip_password, sip_domain, sip_registrar,
                 sip_transport, sip_port, sip_auth_username, sip_display_name,
-                active, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                active, created_at, updated_at, device_model, app_version
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 push_token = excluded.push_token,
                 alert_token = excluded.alert_token,
@@ -227,7 +258,9 @@ impl Database {
                 sip_auth_username = excluded.sip_auth_username,
                 sip_display_name = excluded.sip_display_name,
                 active = excluded.active,
-                updated_at = excluded.updated_at
+                updated_at = excluded.updated_at,
+                device_model = COALESCE(excluded.device_model, devices.device_model),
+                app_version = COALESCE(excluded.app_version, devices.app_version)
             "#,
         )
         .bind(&device.id)
@@ -248,6 +281,8 @@ impl Database {
         .bind(device.active)
         .bind(device.created_at)
         .bind(device.updated_at)
+        .bind(&device.device_model)
+        .bind(&device.app_version)
         .execute(&self.pool)
         .await?;
 

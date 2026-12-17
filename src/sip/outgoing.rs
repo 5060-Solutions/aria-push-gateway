@@ -122,7 +122,8 @@ impl OutgoingInvite {
              Contact: <sip:{user}@{ip}:{port};transport=udp>\r\n\
              Content-Type: application/sdp\r\n\
              Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, REFER, NOTIFY\r\n\
-             User-Agent: Aria-Gateway/0.1.0\r\n",
+             User-Agent: {ua}\r\n",
+            ua = self.account.user_agent(),
             target = self.target_uri,
             name = quote_display_name(&self.account.display_name),
             domain = self.account.domain,

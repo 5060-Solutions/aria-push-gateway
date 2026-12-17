@@ -54,6 +54,22 @@ pub fn is_valid_display_name(name: &str) -> bool {
     name.chars().count() <= MAX_DISPLAY_NAME_LEN && !name.chars().any(char::is_control)
 }
 
+/// The longest device model or app version the gateway accepts.
+pub const MAX_DEVICE_LABEL_LEN: usize = 64;
+
+/// A device model ("Pixel 8 Pro") or app version ("1.4.2"), already trimmed,
+/// for the User-Agent of the device's SIP messages: 1 to 64 printable ASCII
+/// characters, none of them `(`, `)`, `;`, `,`, `\` or `"`, which would end,
+/// split or escape the parenthesized part of the header (a backslash starts a
+/// quoted-pair in an RFC 3261 comment). Control characters (CR, LF among them)
+/// and anything beyond ASCII are refused.
+pub fn is_valid_device_label(label: &str) -> bool {
+    (1..=MAX_DEVICE_LABEL_LEN).contains(&label.len())
+        && label
+            .chars()
+            .all(|c| (' '..='~').contains(&c) && !"(),;\\\"".contains(c))
+}
+
 /// The Request-URI for a call to `destination`: a number or extension
 /// (placed in `domain`), `user@host`, or a `sip:`/`sips:` URI, validated
 /// like a transfer target.
@@ -137,6 +153,43 @@ mod tests {
         assert!(is_valid_display_name(""));
         assert!(!is_valid_display_name("Bob\r\nX-Evil: 1"));
         assert!(!is_valid_display_name("Bob\u{0}"));
+    }
+
+    #[test]
+    fn device_labels() {
+        for ok in [
+            "Pixel 8 Pro",
+            "iPhone 16 Pro",
+            "1.4.2",
+            "a",
+            &"a".repeat(64),
+            "SM-S928B",
+            "1.4.2-beta+7",
+        ] {
+            assert!(is_valid_device_label(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "Pixel (8)",
+            "Pixel 8)",
+            "(Pixel",
+            "a;b",
+            "a,b",
+            "1.4.2\\",
+            "a\\b",
+            "a\"b",
+            "a\r\nX-Evil: 1",
+            "a\nb",
+            "a\rb",
+            "a\tb",
+            "a\u{0}b",
+            "a\u{7f}b",
+            "Pixel 8 \u{e9}",
+            "\u{1f4f1}",
+            &"a".repeat(65),
+        ] {
+            assert!(!is_valid_device_label(bad), "{bad:?}");
+        }
     }
 
     #[test]

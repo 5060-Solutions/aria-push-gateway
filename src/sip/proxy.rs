@@ -31,15 +31,28 @@ pub struct SipAccountConfig {
     pub port: u16,
     pub auth_username: Option<String>,
     pub display_name: String,
-    /// `ios` or `android`: named in the REGISTER's User-Agent, which is how
-    /// the PBX labels the device ("Aria for Android").
+    /// `ios`, `android`, `watchos` or `wearos`: named in the REGISTER's
+    /// User-Agent, which is how the PBX labels the device ("Aria for Android").
     pub platform: String,
+    /// The device's model ("Pixel 8 Pro"), as the app reported it, or `None`.
+    pub device_model: Option<String>,
+    /// The app's version ("1.4.2"), as the app reported it, or `None`.
+    pub app_version: Option<String>,
     /// The app can place a call itself when the PBX asks (`originate` at
     /// device registration): its REGISTER Contact carries `+aria-refer`.
     pub originate: bool,
 }
 
 impl SipAccountConfig {
+    /// The User-Agent of every request sent for this device.
+    pub fn user_agent(&self) -> String {
+        message::register_user_agent(
+            &self.platform,
+            self.device_model.as_deref(),
+            self.app_version.as_deref(),
+        )
+    }
+
     pub fn effective_auth_username(&self) -> &str {
         self.auth_username
             .as_deref()
@@ -191,6 +204,8 @@ impl ProxyRegistration {
                 auth_username: None,
                 display_name: String::new(),
                 platform: "android".into(),
+                device_model: None,
+                app_version: None,
                 originate: false,
             },
             socket,
@@ -836,7 +851,7 @@ impl SipProxyManager {
                 None,
                 r.expires(),
                 &r.instance,
-                &r.config.platform,
+                &r.config.user_agent(),
                 r.config.originate,
             );
             (msg, r.server_addr, r.socket.clone())
@@ -1494,7 +1509,7 @@ impl SipProxyManager {
                         Some(&auth.to_header()),
                         r.expires(),
                         &r.instance,
-                        &r.config.platform,
+                        &r.config.user_agent(),
                         r.config.originate,
                     );
 
@@ -2619,6 +2634,8 @@ Content-Length: 0\r\n\r\n";
             auth_username: None,
             display_name: String::new(),
             platform: "android".into(),
+            device_model: None,
+            app_version: None,
             originate: false,
         }
     }
