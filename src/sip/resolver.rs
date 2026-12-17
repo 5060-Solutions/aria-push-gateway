@@ -14,11 +14,12 @@ use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use hickory_resolver::config::{ResolverConfig, ResolverOpts};
-use hickory_resolver::error::{ResolveError, ResolveErrorKind};
+use hickory_resolver::config::{ResolverConfig, GOOGLE};
+use hickory_resolver::net::runtime::TokioRuntimeProvider;
+use hickory_resolver::net::{DnsError, NetError};
 use hickory_resolver::proto::op::ResponseCode;
-use hickory_resolver::proto::rr::rdata::SRV;
-use hickory_resolver::TokioAsyncResolver;
+use hickory_resolver::proto::rr::RData;
+use hickory_resolver::TokioResolver;
 use tokio::sync::RwLock;
 
 use super::transport::Transport;
@@ -157,14 +158,9 @@ impl std::fmt::Display for NoSuchName {
 impl std::error::Error for NoSuchName {}
 
 /// Whether `e` is a definite "no such records" answer (see [`NoSuchName`]).
-fn is_no_such_name(e: &ResolveError) -> bool {
-    matches!(
-        e.kind(),
-        ResolveErrorKind::NoRecordsFound {
-            response_code: ResponseCode::NXDomain | ResponseCode::NoError,
-            ..
-        }
-    )
+fn is_no_such_name(e: &NetError) -> bool {
+    matches!(e, NetError::Dns(DnsError::NoRecordsFound(empty))
+        if matches!(empty.response_code, ResponseCode::NXDomain | ResponseCode::NoError))
 }
 
 /// What an SRV lookup found.
@@ -188,7 +184,7 @@ pub struct StaticDns {
 }
 
 enum Backend {
-    Dns(Box<TokioAsyncResolver>),
+    Dns(Box<TokioResolver>),
     #[cfg(test)]
     Static(StaticDns),
 }
@@ -207,7 +203,7 @@ impl Backend {
             Self::Dns(r) => {
                 let lookup = match r.srv_lookup(name).await {
                     Ok(l) => l,
-                    Err(e) if matches!(e.kind(), ResolveErrorKind::NoRecordsFound { .. }) => {
+                    Err(e) if e.is_no_records_found() => {
                         return Ok(SrvAnswer {
                             records: Vec::new(),
                             ttl: Duration::from_secs(30),
@@ -217,16 +213,19 @@ impl Backend {
                     Err(e) => return Err(e.into()),
                 };
                 let ttl = lookup
-                    .as_lookup()
                     .valid_until()
                     .saturating_duration_since(Instant::now());
                 let records = lookup
+                    .answers()
                     .iter()
-                    .map(|r: &SRV| SrvRecord {
-                        priority: r.priority(),
-                        weight: r.weight(),
-                        port: r.port(),
-                        target: r.target().to_string().trim_end_matches('.').to_string(),
+                    .filter_map(|answer| match &answer.data {
+                        RData::SRV(r) => Some(SrvRecord {
+                            priority: r.priority,
+                            weight: r.weight,
+                            port: r.port,
+                            target: r.target.to_string().trim_end_matches('.').to_string(),
+                        }),
+                        _ => None,
                     })
                     .collect();
                 Ok(SrvAnswer {
@@ -401,10 +400,13 @@ pub struct RegistrarTarget {
 }
 
 impl SrvResolver {
-    /// Create a new SRV resolver using system DNS configuration.
+    /// Keep the public UDP and TCP servers used by Hickory 0.24's default configuration.
     pub fn new() -> anyhow::Result<Self> {
-        let resolver =
-            TokioAsyncResolver::tokio(ResolverConfig::default(), ResolverOpts::default());
+        let resolver = TokioResolver::builder_with_config(
+            ResolverConfig::udp_and_tcp(&GOOGLE),
+            TokioRuntimeProvider::default(),
+        )
+        .build()?;
         Ok(Self {
             backend: Backend::Dns(Box::new(resolver)),
             cache: RwLock::new(HashMap::new()),
@@ -696,6 +698,23 @@ impl SrvResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_definitive_missing_answers_allow_registrar_fallback() {
+        use hickory_resolver::net::NoRecords;
+        use hickory_resolver::proto::op::Query;
+
+        for code in [ResponseCode::NXDomain, ResponseCode::NoError] {
+            let missing = NetError::from(NoRecords::new(Query::default(), code));
+            assert!(is_no_such_name(&missing));
+        }
+        for code in [ResponseCode::ServFail, ResponseCode::Refused] {
+            let transient = NetError::Dns(DnsError::ResponseCode(code));
+            assert!(!is_no_such_name(&transient));
+            let empty = NetError::from(NoRecords::new(Query::default(), code));
+            assert!(!is_no_such_name(&empty));
+        }
+    }
 
     #[tokio::test]
     async fn ip_literals_resolve_without_dns() {

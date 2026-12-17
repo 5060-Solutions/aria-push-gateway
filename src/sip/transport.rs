@@ -824,18 +824,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_ring_client_cannot_meet_a_post_quantum_only_server() {
+    async fn an_x25519_only_client_cannot_meet_a_post_quantum_only_server() {
         let (acceptor, roots) =
             pq_server(vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]);
         let mut store = rustls::RootCertStore::empty();
         store.add(roots).unwrap();
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(store)
-        .with_no_client_auth();
+        // Keep the client classical-only even as the provider defaults change.
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(store)
+            .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         assert!(handshake(connector, acceptor).await.is_err());
     }
