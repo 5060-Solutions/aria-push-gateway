@@ -351,6 +351,16 @@ struct RegisterDeviceRequest {
     /// `x_aria_originate` and `originate_refer`). Older builds omit it.
     #[serde(default)]
     originate: bool,
+    /// The device's model, e.g. `Pixel 8 Pro`, shown by the PBX in its list of
+    /// registrations through the REGISTER's User-Agent. Optional; omitted or
+    /// null leaves a stored value unchanged. At most 64 characters after
+    /// trimming, printable ASCII without `(`, `)`, `;` or `,`; an empty or
+    /// blank string counts as omitted; anything else is 400 naming the field.
+    #[serde(default)]
+    device_model: Option<String>,
+    /// The app's version, e.g. `1.4.2`. Same rules as `device_model`.
+    #[serde(default)]
+    app_version: Option<String>,
     sip_username: String,
     sip_password: String,
     sip_domain: String,
@@ -377,9 +387,48 @@ struct RegisterDeviceResponse {
     status: String,
 }
 
+/// Why a registration was refused: a bare status, or a `400` naming the field
+/// (`{"error":"invalid_field","field":"device_model"}`).
+enum RegisterError {
+    Status(StatusCode),
+    Field(&'static str),
+}
+
+impl From<StatusCode> for RegisterError {
+    fn from(status: StatusCode) -> Self {
+        Self::Status(status)
+    }
+}
+
+impl IntoResponse for RegisterError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Status(status) => status.into_response(),
+            Self::Field(field) => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "invalid_field", "field": field })),
+            )
+                .into_response(),
+        }
+    }
+}
+
+/// Trim an optional device label (`device_model`, `app_version`); blank means
+/// omitted, and an invalid one is a 400 naming `field`.
+fn clean_device_label(
+    field: &'static str,
+    raw: Option<&str>,
+) -> Result<Option<String>, RegisterError> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(v) if validate::is_valid_device_label(v) => Ok(Some(v.to_owned())),
+        Some(_) => Err(RegisterError::Field(field)),
+    }
+}
+
 /// Reject a registration whose fields would not be safe to place into SIP
 /// messages (CR/LF, URI or quoted-string delimiters, unknown transport).
-fn validate_registration(req: &mut RegisterDeviceRequest) -> Result<(), StatusCode> {
+fn validate_registration(req: &mut RegisterDeviceRequest) -> Result<(), RegisterError> {
     let tokenless_ok = matches!(req.platform.as_str(), "watchos" | "wearos");
     let valid = (tokenless_ok || !req.push_token.is_empty())
         && matches!(
@@ -409,10 +458,12 @@ fn validate_registration(req: &mut RegisterDeviceRequest) -> Result<(), StatusCo
             && !req.push_token.is_empty()
             && req.bundle_id.as_deref().is_none_or(str::is_empty));
     if !valid {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
     req.sip_transport =
         validate::normalize_transport(&req.sip_transport).ok_or(StatusCode::BAD_REQUEST)?;
+    req.device_model = clean_device_label("device_model", req.device_model.as_deref())?;
+    req.app_version = clean_device_label("app_version", req.app_version.as_deref())?;
     Ok(())
 }
 
@@ -420,7 +471,7 @@ async fn register_device(
     State(state): State<AppState>,
     auth: AuthUser,
     body: Result<Json<RegisterDeviceRequest>, JsonRejection>,
-) -> Result<Json<RegisterDeviceResponse>, StatusCode> {
+) -> Result<Json<RegisterDeviceResponse>, RegisterError> {
     let Json(mut req) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
     validate_registration(&mut req)?;
     // A phone keeps its device id, and so its `+sip.instance`, across
@@ -438,6 +489,19 @@ async fn register_device(
             uuid::Uuid::new_v4().to_string()
         }
     };
+    // Values the app left out stay as they were stored for this device.
+    if req.device_model.is_none() || req.app_version.is_none() {
+        match state.db.get_device(&device_id).await {
+            Ok(Some(stored)) if stored.user_id == auth.user_id => {
+                req.device_model = req.device_model.or(stored.device_model);
+                req.app_version = req.app_version.or(stored.app_version);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(user = %auth.user_id, %e, "could not read the device's stored model");
+            }
+        }
+    }
     let now = chrono::Utc::now();
 
     let record = DeviceRecord {
@@ -448,6 +512,8 @@ async fn register_device(
         bundle_id: req.bundle_id,
         alert_token: req.alert_token.filter(|t| !t.is_empty()),
         originate: req.originate,
+        device_model: req.device_model,
+        app_version: req.app_version,
         sip_username: req.sip_username,
         sip_password: req.sip_password,
         sip_domain: req.sip_domain,
@@ -1309,6 +1375,8 @@ mod tests {
                     bundle_id: None,
                     alert_token: None,
                     originate: false,
+                    device_model: None,
+                    app_version: None,
                     sip_username: sip_username.into(),
                     sip_password: "pw".into(),
                     sip_domain: "pbx.example.com".into(),
@@ -2022,6 +2090,173 @@ Content-Length: 0\r\n\r\n";
         register
     }
 
+    fn user_agent_of(register: &str) -> String {
+        crate::sip::message::extract_header(register, "User-Agent").unwrap()
+    }
+
+    /// Like `register_with`, then the next REGISTER that is not the earlier
+    /// session's `Expires: 0` (a device registering again retires it first).
+    async fn register_live(
+        app: &TestApp,
+        user: &str,
+        push_token: &str,
+        extra: serde_json::Value,
+        pbx: &tokio::net::UdpSocket,
+    ) -> String {
+        let mut register = register_with(app, user, push_token, extra, pbx).await;
+        while crate::sip::message::extract_header(&register, "Expires").as_deref() == Some("0") {
+            register = recv_text(pbx).await;
+        }
+        register
+    }
+
+    /// `POST /v1/devices` with `extra` merged into a valid android body.
+    async fn post_with(
+        app: &TestApp,
+        push_token: &str,
+        extra: serde_json::Value,
+        pbx: &tokio::net::UdpSocket,
+    ) -> (StatusCode, String) {
+        let jwt = auth::create_token("bob", JWT_SECRET, 3600).unwrap();
+        let mut body = serde_json::json!({
+            "platform": "android",
+            "push_token": push_token,
+            "sip_username": "1001",
+            "sip_password": "pw",
+            "sip_domain": "pbx.example.com",
+            "sip_registrar": "127.0.0.1",
+            "sip_port": pbx.local_addr().unwrap().port(),
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        app.send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/devices")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_register_user_agent_names_the_model_and_app_the_app_reported() {
+        let app = test_app(Some(ISSUER_KEY)).await;
+        let pbx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        // Older app: platform only.
+        let r = register_live(&app, "bob", "tok-a", serde_json::json!({}), &pbx).await;
+        assert_eq!(user_agent_of(&r), "Aria-Gateway/0.1.0 (android)");
+
+        // Both, trimmed.
+        let both = serde_json::json!({"device_model": "  Pixel 8 Pro ", "app_version": "1.4.2"});
+        let r = register_live(&app, "bob", "tok-a", both, &pbx).await;
+        assert_eq!(
+            user_agent_of(&r),
+            "Aria-Gateway/0.1.0 (android; Pixel 8 Pro; app 1.4.2)"
+        );
+
+        // Omitted (and null, and blank) leave the stored values unchanged.
+        for extra in [
+            serde_json::json!({}),
+            serde_json::json!({"device_model": null, "app_version": null}),
+            serde_json::json!({"device_model": "  ", "app_version": ""}),
+        ] {
+            let r = register_live(&app, "bob", "tok-a", extra, &pbx).await;
+            assert_eq!(
+                user_agent_of(&r),
+                "Aria-Gateway/0.1.0 (android; Pixel 8 Pro; app 1.4.2)"
+            );
+        }
+        let stored = app.db.list_active_devices_for_user("bob").await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].device_model.as_deref(), Some("Pixel 8 Pro"));
+        assert_eq!(stored[0].app_version.as_deref(), Some("1.4.2"));
+
+        // One value updated, the other kept.
+        let r = register_live(
+            &app,
+            "bob",
+            "tok-a",
+            serde_json::json!({"app_version": "1.5.0"}),
+            &pbx,
+        )
+        .await;
+        assert_eq!(
+            user_agent_of(&r),
+            "Aria-Gateway/0.1.0 (android; Pixel 8 Pro; app 1.5.0)"
+        );
+
+        // Only the model, and only the app, on devices of their own.
+        let r = register_live(
+            &app,
+            "carol",
+            "tok-b",
+            serde_json::json!({"device_model": "Galaxy S24"}),
+            &pbx,
+        )
+        .await;
+        assert_eq!(
+            user_agent_of(&r),
+            "Aria-Gateway/0.1.0 (android; Galaxy S24)"
+        );
+        let r = register_live(
+            &app,
+            "dave",
+            "tok-c",
+            serde_json::json!({"app_version": "2.0"}),
+            &pbx,
+        )
+        .await;
+        assert_eq!(user_agent_of(&r), "Aria-Gateway/0.1.0 (android; app 2.0)");
+    }
+
+    #[tokio::test]
+    async fn a_device_model_or_app_version_that_is_unsafe_for_a_header_is_a_400_naming_the_field() {
+        let app = test_app(Some(ISSUER_KEY)).await;
+        let pbx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let too_long = "a".repeat(65);
+        let bad_values: [&str; 11] = [
+            "Pixel (8)",
+            "Pixel 8)",
+            "a;b",
+            "a,b",
+            "Pixel\r\nX-Evil: 1",
+            "Pixel\n8",
+            "Pixel\t8",
+            "Pixel\u{0}8",
+            "Pixel \u{e9}",
+            "\u{1f4f1}",
+            &too_long,
+        ];
+        for field in ["device_model", "app_version"] {
+            for bad in bad_values {
+                let (status, body) =
+                    post_with(&app, "tok", serde_json::json!({ field: bad }), &pbx).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{field}={bad:?}");
+                assert_eq!(
+                    body,
+                    format!(r#"{{"error":"invalid_field","field":"{field}"}}"#),
+                    "{field}={bad:?}"
+                );
+            }
+            // A non-string is refused too.
+            let (status, _) = post_with(&app, "tok", serde_json::json!({ field: 7 }), &pbx).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}=7");
+            // 64 characters after trimming is the limit.
+            let limit = format!("  {}  ", "a".repeat(64));
+            let (status, body) =
+                post_with(&app, "tok", serde_json::json!({ field: limit }), &pbx).await;
+            assert_eq!(status, StatusCode::OK, "{field}: {body}");
+            assert!(recv_text(&pbx).await.starts_with("REGISTER "));
+        }
+        // Nothing was stored for a refused registration.
+        assert!(app.db.list_active_devices().await.unwrap().len() <= 1);
+    }
+
     #[tokio::test]
     async fn the_register_contact_carries_aria_refer_only_for_an_app_that_declares_originate() {
         let app = test_app(Some(ISSUER_KEY)).await;
@@ -2544,6 +2779,8 @@ Content-Length: 0\r\n\r\n";
                 bundle_id: None,
                 alert_token: None,
                 originate: false,
+                device_model: None,
+                app_version: None,
                 sip_username: "1001".into(),
                 sip_password: "stored-pw".into(),
                 sip_domain: "pbx.example.com".into(),

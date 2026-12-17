@@ -477,14 +477,34 @@ pub fn retry_after_secs(msg: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-/// The User-Agent of a REGISTER: the gateway, and the platform of the phone it
-/// stands for, `Aria-Gateway/0.1.0 (android)`. The PBX reads the parenthesis
-/// to name the device for "Move to...".
-pub fn register_user_agent(platform: &str) -> String {
+/// The User-Agent of the SIP messages sent for a device: the gateway, and the
+/// device it stands for, `Aria-Gateway/<version> (<platform>; <model>; app
+/// <app version>)`. The parts that are not known are left out
+/// (`Aria-Gateway/0.1.0 (android)`, `(android; Pixel 8 Pro)`,
+/// `(android; app 1.4.2)`). The PBX reads the parenthesis to name the device
+/// in its registrations list and for "Move to...". `model` and `app_version`
+/// were validated at registration (`validate::is_valid_device_label`).
+pub fn register_user_agent(
+    platform: &str,
+    model: Option<&str>,
+    app_version: Option<&str>,
+) -> String {
     let p = platform.trim().to_ascii_lowercase();
-    match p.as_str() {
-        "ios" | "android" | "watchos" | "wearos" => format!("Aria-Gateway/0.1.0 ({p})"),
-        _ => "Aria-Gateway/0.1.0".to_owned(),
+    let mut parts = Vec::new();
+    if matches!(p.as_str(), "ios" | "android" | "watchos" | "wearos") {
+        parts.push(p);
+    }
+    if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        parts.push(m.to_owned());
+    }
+    if let Some(a) = app_version.map(str::trim).filter(|a| !a.is_empty()) {
+        parts.push(format!("app {a}"));
+    }
+    let ua = concat!("Aria-Gateway/", env!("CARGO_PKG_VERSION"));
+    if parts.is_empty() {
+        ua.to_owned()
+    } else {
+        format!("{ua} ({})", parts.join("; "))
     }
 }
 
@@ -503,11 +523,10 @@ pub fn build_register(
     auth_header: Option<&str>,
     expires: u32,
     instance: &str,
-    platform: &str,
+    ua: &str,
     originate: bool,
 ) -> String {
     let branch = generate_branch();
-    let ua = register_user_agent(platform);
     let tp = transport.to_uppercase();
     let contact = register_contact(
         username, local_ip, local_port, transport, instance, originate,
@@ -984,6 +1003,43 @@ mod tests {
     }
 
     #[test]
+    fn the_register_user_agent_lists_only_what_is_known() {
+        let ua = register_user_agent;
+        assert_eq!(ua("android", None, None), "Aria-Gateway/0.1.0 (android)");
+        assert_eq!(
+            ua("android", Some("Pixel 8 Pro"), None),
+            "Aria-Gateway/0.1.0 (android; Pixel 8 Pro)"
+        );
+        assert_eq!(
+            ua("android", None, Some("1.4.2")),
+            "Aria-Gateway/0.1.0 (android; app 1.4.2)"
+        );
+        assert_eq!(
+            ua("android", Some("Pixel 8 Pro"), Some("1.4.2")),
+            "Aria-Gateway/0.1.0 (android; Pixel 8 Pro; app 1.4.2)"
+        );
+        assert_eq!(
+            ua("ios", Some("iPhone 16 Pro"), Some("2.0")),
+            "Aria-Gateway/0.1.0 (ios; iPhone 16 Pro; app 2.0)"
+        );
+        assert_eq!(
+            ua("watchos", Some("Apple Watch Ultra 2"), Some("1.0")),
+            "Aria-Gateway/0.1.0 (watchos; Apple Watch Ultra 2; app 1.0)"
+        );
+        assert_eq!(
+            ua("wearos", None, Some("1.0")),
+            "Aria-Gateway/0.1.0 (wearos; app 1.0)"
+        );
+        // Blank values count as unknown; an unknown platform is left out.
+        assert_eq!(
+            ua("android", Some(" "), Some("")),
+            "Aria-Gateway/0.1.0 (android)"
+        );
+        assert_eq!(ua("tablet", None, None), "Aria-Gateway/0.1.0");
+        assert_eq!(ua("tablet", Some("X"), None), "Aria-Gateway/0.1.0 (X)");
+    }
+
+    #[test]
     fn register_contact_carries_instance_and_reg_id() {
         let inst = instance_urn("dev1");
         let c = register_contact("1001", "10.0.0.5", 5070, "udp", &inst, false);
@@ -1004,12 +1060,15 @@ mod tests {
             None,
             3600,
             &inst,
-            "android",
+            "Aria-Gateway/0.1.0 (android)",
             false,
         );
         assert!(msg.contains(&format!("Contact: {c}\r\n")));
         assert!(msg.contains("User-Agent: Aria-Gateway/0.1.0 (android)\r\n"));
-        assert_eq!(register_user_agent("tablet"), "Aria-Gateway/0.1.0");
+        assert_eq!(
+            register_user_agent("tablet", None, None),
+            "Aria-Gateway/0.1.0"
+        );
         assert!(msg.contains("Supported: outbound, path\r\n"));
     }
 
@@ -1022,8 +1081,20 @@ mod tests {
         assert!(marked.ends_with(";reg-id=1;+aria-refer"), "{marked}");
         let reg = |originate| {
             build_register(
-                "1001", "pbx", "pbx", "10.0.0.5", 5070, "udp", "cid", 1, "tag", None, 3600, &inst,
-                "ios", originate,
+                "1001",
+                "pbx",
+                "pbx",
+                "10.0.0.5",
+                5070,
+                "udp",
+                "cid",
+                1,
+                "tag",
+                None,
+                3600,
+                &inst,
+                "Aria-Gateway/0.1.0 (ios)",
+                originate,
             )
         };
         assert!(!reg(false).contains("aria-refer"));

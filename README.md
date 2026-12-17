@@ -504,9 +504,29 @@ re-registration fails.
   "sip_transport": "udp",
   "sip_port": 5060,
   "sip_display_name": "Alice",
-  "originate": true
+  "originate": true,
+  "device_model": "Pixel 8 Pro",
+  "app_version": "1.4.2"
 }
 ```
+
+`device_model` and `app_version` are optional strings that name the real
+device in the PBX's list of registrations. The gateway registers on the
+phone's behalf, so its REGISTER (and its outgoing INVITEs) carry
+`User-Agent: Aria-Gateway/<gateway version> (<platform>; <model>; app <app
+version>)`, with the parts it does not know left out: `(android)`,
+`(android; Pixel 8 Pro)`, `(android; app 1.4.2)`,
+`(android; Pixel 8 Pro; app 1.4.2)`. Both values go into a SIP header, so each
+is trimmed, then must be 1 to 64 printable ASCII characters (space through `~`)
+and none of `(`, `)`, `;`, `,`; anything else (a control character such as CR
+or LF, a non-ASCII character, 65 or more characters, a value that is not a
+string) is `400 {"error":"invalid_field","field":"device_model"}` (or
+`"app_version"`), never silently cleaned. `null`, absent, and an empty or blank
+string all mean "not sent": a device that registers again without them keeps
+the values stored for it, and one that sends them replaces them. Both apply to
+every platform, watches included. Other messages the gateway sends for the
+device (responses, in-dialog requests, OPTIONS) still carry the plain
+`Aria-Gateway/<version>`.
 
 `originate` is optional (boolean, default `false`): set it only when the app
 handles a PBX request to place a call (see [Place a call from the

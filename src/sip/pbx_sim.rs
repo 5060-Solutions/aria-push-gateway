@@ -265,6 +265,8 @@ fn account(transport: &str) -> SipAccountConfig {
         auth_username: None,
         display_name: String::new(),
         platform: "ios".into(),
+        device_model: None,
+        app_version: None,
         originate: false,
     }
 }
