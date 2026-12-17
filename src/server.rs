@@ -2219,9 +2219,12 @@ Content-Length: 0\r\n\r\n";
         let app = test_app(Some(ISSUER_KEY)).await;
         let pbx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let too_long = "a".repeat(65);
-        let bad_values: [&str; 11] = [
+        let bad_values: [&str; 14] = [
             "Pixel (8)",
             "Pixel 8)",
+            "1.4.2\\",
+            "Pixel\\8",
+            "Pixel \"8\"",
             "a;b",
             "a,b",
             "Pixel\r\nX-Evil: 1",

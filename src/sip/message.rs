@@ -494,10 +494,21 @@ pub fn register_user_agent(
     if matches!(p.as_str(), "ios" | "android" | "watchos" | "wearos") {
         parts.push(p);
     }
-    if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
-        parts.push(m.to_owned());
+    // The stored values are checked again: a row written by any other path
+    // must never malform the header.
+    let usable = |v: Option<&str>| {
+        let v = v.map(str::trim).filter(|v| !v.is_empty())?;
+        if crate::sip::validate::is_valid_device_label(v) {
+            Some(v.to_owned())
+        } else {
+            tracing::warn!("a stored device model or app version is not valid and was left out of the User-Agent");
+            None
+        }
+    };
+    if let Some(m) = usable(model) {
+        parts.push(m);
     }
-    if let Some(a) = app_version.map(str::trim).filter(|a| !a.is_empty()) {
+    if let Some(a) = usable(app_version) {
         parts.push(format!("app {a}"));
     }
     let ua = concat!("Aria-Gateway/", env!("CARGO_PKG_VERSION"));
@@ -1035,6 +1046,13 @@ mod tests {
             ua("android", Some(" "), Some("")),
             "Aria-Gateway/0.1.0 (android)"
         );
+        for bad in ["a\\", "a\\b", "a\"b", "a\r\nX: y", "a(b", "a)b", "a;b"] {
+            assert_eq!(
+                ua("android", Some(bad), Some(bad)),
+                "Aria-Gateway/0.1.0 (android)",
+                "{bad:?}"
+            );
+        }
         assert_eq!(ua("tablet", None, None), "Aria-Gateway/0.1.0");
         assert_eq!(ua("tablet", Some("X"), None), "Aria-Gateway/0.1.0 (X)");
     }

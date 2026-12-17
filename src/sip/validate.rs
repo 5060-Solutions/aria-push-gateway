@@ -59,14 +59,15 @@ pub const MAX_DEVICE_LABEL_LEN: usize = 64;
 
 /// A device model ("Pixel 8 Pro") or app version ("1.4.2"), already trimmed,
 /// for the User-Agent of the device's SIP messages: 1 to 64 printable ASCII
-/// characters, none of them `(`, `)`, `;` or `,`, which would end or split the
-/// parenthesized part of the header. Control characters (CR, LF among them)
+/// characters, none of them `(`, `)`, `;`, `,`, `\` or `"`, which would end,
+/// split or escape the parenthesized part of the header (a backslash starts a
+/// quoted-pair in an RFC 3261 comment). Control characters (CR, LF among them)
 /// and anything beyond ASCII are refused.
 pub fn is_valid_device_label(label: &str) -> bool {
     (1..=MAX_DEVICE_LABEL_LEN).contains(&label.len())
         && label
             .chars()
-            .all(|c| (' '..='~').contains(&c) && !"(),;".contains(c))
+            .all(|c| (' '..='~').contains(&c) && !"(),;\\\"".contains(c))
 }
 
 /// The Request-URI for a call to `destination`: a number or extension
@@ -174,6 +175,9 @@ mod tests {
             "(Pixel",
             "a;b",
             "a,b",
+            "1.4.2\\",
+            "a\\b",
+            "a\"b",
             "a\r\nX-Evil: 1",
             "a\nb",
             "a\rb",

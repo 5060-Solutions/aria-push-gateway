@@ -518,7 +518,7 @@ version>)`, with the parts it does not know left out: `(android)`,
 `(android; Pixel 8 Pro)`, `(android; app 1.4.2)`,
 `(android; Pixel 8 Pro; app 1.4.2)`. Both values go into a SIP header, so each
 is trimmed, then must be 1 to 64 printable ASCII characters (space through `~`)
-and none of `(`, `)`, `;`, `,`; anything else (a control character such as CR
+and none of `(`, `)`, `;`, `,`, `\` or `"`; anything else (a control character such as CR
 or LF, a non-ASCII character, 65 or more characters, a value that is not a
 string) is `400 {"error":"invalid_field","field":"device_model"}` (or
 `"app_version"`), never silently cleaned. `null`, absent, and an empty or blank
