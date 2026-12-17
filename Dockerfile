@@ -4,10 +4,10 @@ RUN apk add --no-cache musl-dev build-base cmake perl linux-headers pkgconfig
 
 WORKDIR /build
 COPY . .
-RUN cargo build --release
+RUN cargo build --release --locked
 
 # ── Runtime ──────────────────────────────────────────────────────────────────
-FROM alpine:3.24
+FROM alpine:3.25
 
 RUN apk add --no-cache ca-certificates
 
