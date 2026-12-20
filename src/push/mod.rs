@@ -494,6 +494,9 @@ impl PushManager {
         if device.push_token.is_empty() && device.alert_token.is_none() {
             return Err(PushError::NoPushToken);
         }
+        if device.platform == "android" && device.alert_token.as_deref() == Some("") {
+            return Err(PushError::NoAlertToken);
+        }
         let alert = alert.for_device(device);
         match device.platform.as_str() {
             "ios" | "watchos" => self.send_apns_alert(device, &alert).await,
@@ -1260,6 +1263,30 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, PushError::NoAlertToken), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_android_line_can_receive_calls_without_message_alerts() {
+        let mut fcm = mock::MockFcm::start().await;
+        let manager = fcm.manager("dev").await;
+        let mut line = test_device("dev", "android");
+        line.alert_token = Some(String::new());
+        manager.register_device(line.clone()).await;
+        assert!(matches!(
+            manager.send_alert(&line, &alert()).await,
+            Err(PushError::NoAlertToken)
+        ));
+        manager
+            .send_incoming_call(
+                "dev",
+                "call",
+                "1001@pbx",
+                None,
+                &IncomingCallExtras::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fcm.delivered.recv().await.unwrap().0, "call");
     }
 
     #[tokio::test]

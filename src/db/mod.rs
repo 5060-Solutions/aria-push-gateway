@@ -19,7 +19,8 @@ pub struct DeviceRecord {
     /// The token for ordinary (alert) notifications. On iOS this is the
     /// regular APNs device token, which is not the PushKit token in
     /// `push_token`; on Android the same FCM token serves both. `None` for an
-    /// app that has not sent one.
+    /// app that has not sent one. On Android an explicit empty value
+    /// opts this registration out of ordinary alerts only.
     pub alert_token: Option<String>,
     /// The app can place a call itself when the PBX asks (`originate` at
     /// registration). Its REGISTER Contact then carries `+aria-refer`.

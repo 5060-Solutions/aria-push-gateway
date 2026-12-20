@@ -549,10 +549,12 @@ device's REGISTER, which is how the PBX learns the device can do it; an older
 build that omits the field stays unmarked. A value that is not a boolean is
 `400`.
 
-`alert_token` is optional: the token for ordinary notifications (text
-messages). On iOS it is the regular APNs device token, which is not the PushKit
-token in `push_token`; an iOS device without one gets no message alerts. On
-Android the FCM `push_token` serves both.
+`alert_token` controls ordinary notifications such as text messages.
+On iOS, send the regular APNs device token to receive alerts. Omit it
+on a line used only for calls. On Android, omitting the field or sending
+`null` lets FCM use `push_token` for both calls and alerts. Set
+`"alert_token": ""` to receive calls only. Each registration has its own
+preference even when several accounts share a phone.
 
 ### Notifications
 
@@ -577,7 +579,7 @@ nearby. They count as `skipped`; an id that is not the user's device is ignored.
 
 **Response:** `{"sent", "failed", "skipped"}`: devices the provider accepted,
 devices it refused or could not be reached for, and devices that cannot take an
-alert (iOS without an `alert_token`). `200` whatever the counts.
+alert (including accounts set up for calls only). `200` whatever the counts.
 
 ### Call Signaling
 

@@ -507,10 +507,14 @@ async fn register_device(
     let record = DeviceRecord {
         id: device_id.clone(),
         user_id: auth.user_id,
+        // FCM normally uses the call token for alerts. Preserve an explicit
+        // opt-out for a calling line that has no inbox on this phone.
+        alert_token: req
+            .alert_token
+            .filter(|t| !t.is_empty() || req.platform == "android"),
         platform: req.platform,
         push_token: req.push_token,
         bundle_id: req.bundle_id,
-        alert_token: req.alert_token.filter(|t| !t.is_empty()),
         originate: req.originate,
         device_model: req.device_model,
         app_version: req.app_version,
@@ -2346,6 +2350,24 @@ Content-Length: 0\r\n\r\n";
             .await;
         let plain: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(plain.get("x_aria_originate").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_alert_opt_out_belongs_to_the_line_and_survives_a_reload() {
+        let app = test_app(Some(ISSUER_KEY)).await;
+        let pbx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for (user, extra) in [
+            ("alice", serde_json::json!({})),
+            ("bob", serde_json::json!({"alert_token": ""})),
+        ] {
+            register_with(&app, user, "shared-token", extra, &pbx).await;
+        }
+        for (user, expected) in [("alice", None), ("bob", Some(""))] {
+            let stored = app.db.list_active_devices_for_user(user).await.unwrap();
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].push_token, "shared-token");
+            assert_eq!(stored[0].alert_token.as_deref(), expected);
+        }
     }
 
     #[tokio::test]
