@@ -70,6 +70,19 @@ sequenceDiagram
     Note over PBX,App: RTP flows directly<br/>between PBX and App
 ```
 
+### Several accounts on one phone
+
+When two extensions share a push token, the token identifies the handset.
+The gateway includes `lineId` in APNs and FCM calls and alerts for iOS and
+Android. Its value is the extension UUID from the authenticated device
+registration. An INVITE or alert sender cannot set it. Each app uses it to
+route an incoming call to the right account independently of the line the
+user picked for outgoing calls.
+
+Watches and registrations without an extension UUID keep the previous
+payload format. An app can use a call without `lineId` when the phone has
+just its original account.
+
 ### Incoming call responses
 
 The PBX's INVITE is answered without waiting on anything slow:

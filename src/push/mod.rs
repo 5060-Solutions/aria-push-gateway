@@ -169,6 +169,8 @@ struct FcmClient {
 #[derive(Serialize)]
 struct ApnsPayload {
     aps: ApnsAps,
+    #[serde(rename = "lineId", skip_serializing_if = "Option::is_none")]
+    line_id: Option<String>,
     #[serde(rename = "callToken")]
     call_token: String,
     #[serde(rename = "callerUri")]
@@ -206,6 +208,9 @@ struct ApnsPayload {
 /// passes on to the push and the call offer.
 #[derive(Debug, Default, Clone)]
 pub struct IncomingCallExtras {
+    /// The owning extension, populated from the authenticated device at dispatch.
+    /// Never read this from a SIP header or a caller's display name.
+    pub line_id: Option<String>,
     /// `X-Aria-Move`: this INVITE moves a call to the device.
     pub move_id: Option<String>,
     /// `X-Aria-Hold-Return`: the far party of a held call is back.
@@ -223,7 +228,23 @@ pub struct IncomingCallExtras {
     pub caller_verification: Option<message::CallerVerification>,
 }
 
+/// An account ID, not a credential. Old installations and non-PBX clients
+/// without an extension UUID keep the original payload shape.
+fn recipient_line(device: &DeviceRecord) -> Option<String> {
+    matches!(device.platform.as_str(), "ios" | "android")
+        .then(|| uuid::Uuid::parse_str(&device.user_id).ok())
+        .flatten()
+        .map(|id| id.to_string())
+}
+
 impl IncomingCallExtras {
+    fn for_device(&self, device: &DeviceRecord) -> Self {
+        Self {
+            line_id: recipient_line(device),
+            ..self.clone()
+        }
+    }
+
     /// Honor the originate marker only when `allowed` (the device registered
     /// with `originate: true`); otherwise the INVITE is an ordinary call.
     #[must_use]
@@ -237,6 +258,7 @@ impl IncomingCallExtras {
     pub fn from_invite(raw: &str) -> Self {
         let present = |name: &str| message::extract_header(raw, name).filter(|v| !v.is_empty());
         Self {
+            line_id: None,
             move_id: present("X-Aria-Move"),
             hold_return_id: present("X-Aria-Hold-Return"),
             hold_return_name: message::extract_header(raw, "X-Aria-Hold-Return-Name")
@@ -276,6 +298,18 @@ pub struct Alert {
     pub category: Option<String>,
     /// Delivered beside the alert.
     pub data: std::collections::BTreeMap<String, String>,
+}
+
+impl Alert {
+    fn for_device(&self, device: &DeviceRecord) -> Self {
+        let mut alert = self.clone();
+        alert.data.remove("lineId");
+        alert.data.remove("line_id");
+        if let Some(id) = recipient_line(device) {
+            alert.data.insert("lineId".into(), id);
+        }
+        alert
+    }
 }
 
 /// The APNs body of an alert: a visible banner with the app's data beside
@@ -441,13 +475,14 @@ impl PushManager {
             return Err(PushError::NoPushToken);
         }
 
+        let extras = extras.for_device(&device);
         match device.platform.as_str() {
             "ios" | "watchos" => {
-                self.send_apns(&device, call_token, caller_uri, caller_name, extras)
+                self.send_apns(&device, call_token, caller_uri, caller_name, &extras)
                     .await
             }
             "android" | "wearos" => {
-                self.send_fcm(&device, call_token, caller_uri, caller_name, extras)
+                self.send_fcm(&device, call_token, caller_uri, caller_name, &extras)
                     .await
             }
             _ => Err(PushError::UnknownPlatform(device.platform.clone())),
@@ -459,9 +494,10 @@ impl PushManager {
         if device.push_token.is_empty() && device.alert_token.is_none() {
             return Err(PushError::NoPushToken);
         }
+        let alert = alert.for_device(device);
         match device.platform.as_str() {
-            "ios" | "watchos" => self.send_apns_alert(device, alert).await,
-            "android" | "wearos" => self.send_fcm_alert(device, alert).await,
+            "ios" | "watchos" => self.send_apns_alert(device, &alert).await,
+            "android" | "wearos" => self.send_fcm_alert(device, &alert).await,
             _ => Err(PushError::UnknownPlatform(device.platform.clone())),
         }
     }
@@ -866,6 +902,7 @@ fn apns_payload(
             sound: "ringtone.caf".to_string(),
             content_available: 1,
         },
+        line_id: extras.line_id.clone(),
         call_token: call_token.to_string(),
         caller_uri: caller_uri.to_string(),
         caller_name: caller_name.map(|s| s.to_string()),
@@ -890,6 +927,9 @@ fn fcm_data(
     let mut data = serde_json::Map::new();
     data.insert("type".into(), "incoming_call".into());
     data.insert("callToken".into(), call_token.into());
+    if let Some(line_id) = &extras.line_id {
+        data.insert("lineId".into(), line_id.as_str().into());
+    }
     data.insert("callerUri".into(), caller_uri.into());
     if let Some(name) = caller_name {
         data.insert("callerName".into(), name.into());
@@ -1295,6 +1335,59 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, PushError::NotConfigured("APNs")), "{err}");
+    }
+
+    #[test]
+    fn one_phone_receives_a_distinct_line_for_each_extension() {
+        let mut device = test_device("device", "ios");
+        let token = device.push_token.clone();
+        let mut offer = IncomingCallExtras::from_invite(
+            "INVITE sip:1001@test SIP/2.0\r\nX-Aria-Line-Id: spoofed\r\n\r\n",
+        );
+        assert_eq!(offer.line_id, None);
+        offer.line_id = Some("spoofed".to_owned());
+        let alert = Alert {
+            title: "New message".to_owned(),
+            body: None,
+            thread_id: None,
+            category: None,
+            data: [
+                ("lineId".to_owned(), "spoofed".to_owned()),
+                ("line_id".to_owned(), "spoofed".to_owned()),
+            ]
+            .into(),
+        };
+        for platform in ["ios", "android"] {
+            device.platform = platform.to_owned();
+            for _ in 0..2 {
+                let owner = uuid::Uuid::new_v4().to_string();
+                device.user_id = owner.clone();
+                let routed = offer.for_device(&device);
+                let apns = serde_json::to_value(apns_payload("c", "sip:1001@test", None, &routed))
+                    .unwrap();
+                let android = fcm_data("c", "sip:1001@test", None, &routed);
+                assert_eq!(apns["lineId"], owner);
+                assert_eq!(android["lineId"], owner);
+                let notice = alert.for_device(&device);
+                assert_eq!(notice.data["lineId"], owner);
+                assert!(!notice.data.contains_key("line_id"));
+                assert_eq!(device.push_token, token);
+            }
+        }
+        device.platform = "watchos".into();
+        assert!(offer.for_device(&device).line_id.is_none());
+        device.platform = "ios".into();
+        device.user_id = "legacy".into();
+        let legacy = offer.for_device(&device);
+        assert!(fcm_data("c", "unknown", None, &legacy)
+            .get("lineId")
+            .is_none());
+        assert!(
+            serde_json::to_value(apns_payload("c", "unknown", None, &legacy))
+                .unwrap()
+                .get("lineId")
+                .is_none()
+        );
     }
 
     #[test]
