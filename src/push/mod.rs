@@ -883,7 +883,39 @@ impl PushManager {
     }
 }
 
-/// A device record for push tests.
+/// The gateway builds caller_uri from the SIP From user and host. Some PBXs also
+/// put that address (or just the host) in the display name. The push's callerUri
+/// stays intact for call matching and callbacks. Only labels go through here.
+fn caller_label<'a>(caller_uri: &'a str, name: Option<&'a str>) -> &'a str {
+    let (user, host) = caller_uri.split_once('@').unwrap_or((caller_uri, ""));
+    let user = user.split([';', '?']).next().unwrap_or_default().trim();
+    let name = name
+        .unwrap_or_default()
+        .split('<')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .trim_matches('"')
+        .trim();
+    if !name.is_empty()
+        && !name.contains('@')
+        && !name.eq_ignore_ascii_case(host)
+        && !name.eq_ignore_ascii_case(host.split(':').next().unwrap_or_default())
+        && !name.split_once(':').is_some_and(|(scheme, _)| {
+            ["sip", "sips", "tel"]
+                .iter()
+                .any(|v| scheme.eq_ignore_ascii_case(v))
+        })
+    {
+        return name;
+    }
+    if user.is_empty() {
+        "Unknown"
+    } else {
+        user
+    }
+}
+
 /// The VoIP push body for an incoming call. With `extras.move_id` (the
 /// INVITE's `X-Aria-Move`) the push also carries `moveId` and `moveFrom`, so
 /// the app can tell a call moved here from a new one; the hold-return values
@@ -895,7 +927,7 @@ fn apns_payload(
     caller_name: Option<&str>,
     extras: &IncomingCallExtras,
 ) -> ApnsPayload {
-    let display = caller_name.unwrap_or(caller_uri);
+    let display = caller_label(caller_uri, caller_name);
     ApnsPayload {
         aps: ApnsAps {
             alert: ApnsAlert {
@@ -908,11 +940,16 @@ fn apns_payload(
         line_id: extras.line_id.clone(),
         call_token: call_token.to_string(),
         caller_uri: caller_uri.to_string(),
-        caller_name: caller_name.map(|s| s.to_string()),
+        // Installed iOS clients otherwise use callerUri as the CallKit name.
+        // An exact user-part match still permits their contact lookup.
+        caller_name: Some(display.to_string()),
         move_id: extras.move_id.clone(),
         move_from: extras.move_id.as_ref().map(|_| display.to_string()),
         hold_return_id: extras.hold_return_id.clone(),
-        hold_return_name: extras.hold_return_name.clone(),
+        hold_return_name: extras
+            .hold_return_name
+            .as_deref()
+            .map(|s| caller_label(caller_uri, Some(s)).to_string()),
         returning: extras.returning.clone(),
         originate_id: extras.originate.as_ref().map(|o| o.id.clone()),
         originate_to: extras.originate.as_ref().map(|o| o.to.clone()),
@@ -934,18 +971,24 @@ fn fcm_data(
         data.insert("lineId".into(), line_id.as_str().into());
     }
     data.insert("callerUri".into(), caller_uri.into());
-    if let Some(name) = caller_name {
-        data.insert("callerName".into(), name.into());
+    // Android already falls back to the user part and can pick up a name
+    // later from the offer when the push has none.
+    let display = caller_label(caller_uri, caller_name);
+    if caller_name.is_some() {
+        data.insert("callerName".into(), display.into());
     }
     if let Some(id) = &extras.move_id {
         data.insert("moveId".into(), id.as_str().into());
-        data.insert("moveFrom".into(), caller_name.unwrap_or(caller_uri).into());
+        data.insert("moveFrom".into(), display.into());
     }
     if let Some(id) = &extras.hold_return_id {
         data.insert("holdReturnId".into(), id.as_str().into());
     }
     if let Some(name) = &extras.hold_return_name {
-        data.insert("holdReturnName".into(), name.as_str().into());
+        data.insert(
+            "holdReturnName".into(),
+            caller_label(caller_uri, Some(name)).into(),
+        );
     }
     if let Some(r) = &extras.returning {
         data.insert("returning".into(), r.as_str().into());
@@ -1535,6 +1578,74 @@ mod tests {
     }
 
     #[test]
+    fn push_labels_keep_the_name_or_number_without_changing_the_address() {
+        let uri = "+14155550123@tenant.example:5061";
+        let extras = IncomingCallExtras {
+            line_id: Some("line-2".into()),
+            move_id: Some("move-2".into()),
+            ..Default::default()
+        };
+        for (name, expected) in [
+            (None, "+14155550123"),
+            (Some("  "), "+14155550123"),
+            (Some(uri), "+14155550123"),
+            (Some("tenant.example"), "+14155550123"),
+            (Some("TENANT.EXAMPLE:5061"), "+14155550123"),
+            (
+                Some("SIPS:1001@tenant.example;transport=tls"),
+                "+14155550123",
+            ),
+            (Some("\"Ana María\" <sip:1001@tenant.example>"), "Ana María"),
+            (Some(" D'Angelo, Jo "), "D'Angelo, Jo"),
+            (Some("Private"), "Private"),
+        ] {
+            let ios = serde_json::to_value(apns_payload("id", uri, name, &extras)).unwrap();
+            let android = fcm_data("id", uri, name, &extras);
+            assert_eq!(
+                ios["aps"]["alert"]["body"],
+                format!("{expected} is calling")
+            );
+            assert_eq!(ios["callerName"], expected);
+            assert_eq!(
+                android.get("callerName").and_then(|v| v.as_str()),
+                name.map(|_| expected)
+            );
+            for payload in [ios, serde_json::Value::Object(android)] {
+                assert_eq!(payload["callerUri"], uri);
+                assert_eq!(payload["lineId"], "line-2");
+                assert_eq!(payload["callToken"], "id");
+                assert_eq!(payload["moveFrom"], expected);
+                assert_eq!(payload["moveId"], "move-2");
+            }
+        }
+    }
+
+    #[test]
+    fn hold_return_and_unnamed_call_labels_hide_the_host() {
+        let extras = IncomingCallExtras {
+            hold_return_id: Some("held".into()),
+            hold_return_name: Some("sip:2000@tenant.example".into()),
+            ..Default::default()
+        };
+        let ios =
+            serde_json::to_value(apns_payload("id", "2000@tenant.example", None, &extras)).unwrap();
+        assert_eq!(ios["holdReturnName"], "2000");
+        assert_eq!(
+            fcm_data("id", "2000@tenant.example", None, &extras)["holdReturnName"],
+            "2000"
+        );
+        assert_eq!(
+            caller_label("anonymous@anonymous.invalid", None),
+            "anonymous"
+        );
+        assert_eq!(caller_label("@tenant.example", None), "Unknown");
+        assert_eq!(
+            caller_label("2000;phone-context=tenant.example@pbx", None),
+            "2000"
+        );
+    }
+
+    #[test]
     fn push_payloads_carry_the_move_id_only_for_a_move() {
         let moved_extras = IncomingCallExtras {
             move_id: Some("m-1".into()),
@@ -1555,7 +1666,7 @@ mod tests {
         assert_eq!(moved["callToken"], "t");
         let no_name =
             serde_json::to_value(apns_payload("t", "2000@pbx", None, &moved_extras)).unwrap();
-        assert_eq!(no_name["moveFrom"], "2000@pbx");
+        assert_eq!(no_name["moveFrom"], "2000");
 
         let plain = fcm_data("t", "2000@pbx", Some("Bob"), &IncomingCallExtras::default());
         assert!(!plain.contains_key("moveId") && !plain.contains_key("moveFrom"));

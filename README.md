@@ -226,13 +226,21 @@ the gateway's IP. Raise `SIP_STREAM_MAX_PER_IP` (default 32) above the
 number of devices plus concurrent calls. List the gateway's public IP in
 `PUSH_GATEWAY_SIP_SOURCES` on every node.
 
+## Incoming caller ID
+
+Aria keeps the full SIP address in `callerUri` for call matching and callbacks.
+Incoming alerts show a name or the caller's number or extension. A PBX that
+sends `1002@office.example` as the name produces **1002**. Apple pushes also
+use that number as the fallback `callerName` so installed apps can look up a
+contact. Android can still receive a name later in the call offer.
+
 ## Call move
 
 When the PBX moves a call to a device it INVITEs it with `X-Aria-Move:
 <move_id>`. The gateway passes the value on, and only then:
 
 - VoIP push (APNs body, FCM `data`): `moveId` and `moveFrom` (the caller's
-  display name, else its URI), beside `callToken`, `callerUri`, `callerName`.
+  display name, else its number or extension), beside `callToken`, `callerUri`, `callerName`.
 - `GET /v1/calls/{token}` (the call offer): `x_aria_move`, omitted otherwise.
 
 When the PBX ends the old device's leg of a moved or pulled call, its BYE
