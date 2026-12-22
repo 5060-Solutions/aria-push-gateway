@@ -1013,12 +1013,69 @@ impl PushManager {
     }
 }
 
+fn withheld_label(value: &str) -> bool {
+    [
+        "anonymous",
+        "restricted",
+        "private",
+        "withheld",
+        "unknown",
+        "unknown caller",
+        "unavailable",
+    ]
+    .iter()
+    .any(|label| value.eq_ignore_ascii_case(label))
+}
+
+/// The name can identify a different server from the From host after forwarding.
+/// Only match a whole host, never words or punctuation inside a person's name.
+fn network_label(value: &str) -> bool {
+    let raw = value.split([';', '?']).next().unwrap_or_default();
+    if raw.parse::<std::net::SocketAddr>().is_ok()
+        || raw
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok()
+    {
+        return true;
+    }
+    let host = match raw.rsplit_once(':') {
+        Some((name, port)) if port.parse::<u16>().is_ok() => name,
+        _ => raw,
+    };
+    let Some((prefix, suffix)) = host.strip_suffix('.').unwrap_or(host).rsplit_once('.') else {
+        return false;
+    };
+    (2..=63).contains(&suffix.len())
+        && suffix.as_bytes()[0].is_ascii_alphabetic()
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && prefix.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+}
+
+fn hold_label<'a>(uri: &'a str, display: &'a str, name: &'a str) -> &'a str {
+    if withheld_label(display) {
+        display
+    } else {
+        caller_label(uri, Some(name))
+    }
+}
+
 /// The gateway builds caller_uri from the SIP From user and host. Some PBXs also
 /// put that address (or just the host) in the display name. The push's callerUri
 /// stays intact for call matching and callbacks. Only labels go through here.
 fn caller_label<'a>(caller_uri: &'a str, name: Option<&'a str>) -> &'a str {
     let (user, host) = caller_uri.split_once('@').unwrap_or((caller_uri, ""));
     let user = user.split([';', '?']).next().unwrap_or_default().trim();
+    if withheld_label(user) {
+        return user;
+    }
     let name = name
         .unwrap_or_default()
         .split('<')
@@ -1029,6 +1086,7 @@ fn caller_label<'a>(caller_uri: &'a str, name: Option<&'a str>) -> &'a str {
         .trim();
     if !name.is_empty()
         && !name.contains('@')
+        && !network_label(name)
         && !name.eq_ignore_ascii_case(host)
         && !name.eq_ignore_ascii_case(host.split(':').next().unwrap_or_default())
         && !name.split_once(':').is_some_and(|(scheme, _)| {
@@ -1039,7 +1097,7 @@ fn caller_label<'a>(caller_uri: &'a str, name: Option<&'a str>) -> &'a str {
     {
         return name;
     }
-    if user.is_empty() {
+    if user.is_empty() || (host.is_empty() && network_label(user)) {
         "Unknown"
     } else {
         user
@@ -1079,7 +1137,7 @@ fn apns_payload(
         hold_return_name: extras
             .hold_return_name
             .as_deref()
-            .map(|s| caller_label(caller_uri, Some(s)).to_string()),
+            .map(|s| hold_label(caller_uri, display, s).to_string()),
         returning: extras.returning.clone(),
         originate_id: extras.originate.as_ref().map(|o| o.id.clone()),
         originate_to: extras.originate.as_ref().map(|o| o.to.clone()),
@@ -1117,7 +1175,7 @@ fn fcm_data(
     if let Some(name) = &extras.hold_return_name {
         data.insert(
             "holdReturnName".into(),
-            caller_label(caller_uri, Some(name)).into(),
+            hold_label(caller_uri, display, name).into(),
         );
     }
     if let Some(r) = &extras.returning {
@@ -1772,6 +1830,67 @@ mod tests {
     }
 
     #[test]
+    fn pushes_hide_standalone_hosts_other_than_the_from_host() {
+        let uri = "204@192.0.2.10";
+        for name in [
+            "office.ariaroute.com",
+            "phone.example.net:5061",
+            "pbx.example.",
+            "192.0.2.9:5060",
+            "[2001:db8::5]:5061",
+            "trunk.example;transport=tcp",
+        ] {
+            let extra = IncomingCallExtras {
+                move_id: Some("move".into()),
+                hold_return_id: Some("hold".into()),
+                hold_return_name: Some(name.into()),
+                ..Default::default()
+            };
+            let ios = serde_json::to_value(apns_payload("id", uri, Some(name), &extra)).unwrap();
+            let android = fcm_data("id", uri, Some(name), &extra);
+            for field in ["callerName", "moveFrom", "holdReturnName"] {
+                assert_eq!(ios[field], "204", "{field} {name}");
+                assert_eq!(android[field], "204", "{field} {name}");
+            }
+            assert_eq!(ios["aps"]["alert"]["body"], "204 is calling");
+            assert_eq!(ios["callerUri"], uri);
+            assert_eq!(android["callerUri"], uri);
+        }
+        for name in [
+            "Dr. María Lee",
+            "R. J.",
+            "J.R.",
+            "Sales 2.0",
+            "Tech Support",
+            "303.555.0142",
+        ] {
+            assert_eq!(caller_label(uri, Some(name)), name);
+        }
+    }
+
+    #[test]
+    fn a_privacy_marker_wins_over_a_conflicting_name_or_number() {
+        for user in ["anonymous", "Restricted", "PRIVATE", "Withheld"] {
+            let uri = format!("{user}@anonymous.invalid");
+            for name in ["5550142", "Pat Lee"] {
+                assert_eq!(caller_label(&uri, Some(name)), user);
+            }
+        }
+        let uri = "204@pbx.example";
+        let extra = IncomingCallExtras {
+            hold_return_id: Some("hold".into()),
+            hold_return_name: Some("Pat Lee".into()),
+            ..Default::default()
+        };
+        let ios = serde_json::to_value(apns_payload("id", uri, Some("Private"), &extra)).unwrap();
+        let android = fcm_data("id", uri, Some("Private"), &extra);
+        assert_eq!(ios["callerName"], "Private");
+        assert_eq!(ios["holdReturnName"], "Private");
+        assert_eq!(android["holdReturnName"], "Private");
+        assert_eq!(ios["callerUri"], uri);
+    }
+
+    #[test]
     fn hold_return_and_unnamed_call_labels_hide_the_host() {
         let extras = IncomingCallExtras {
             hold_return_id: Some("held".into()),
@@ -1790,6 +1909,8 @@ mod tests {
             "anonymous"
         );
         assert_eq!(caller_label("@tenant.example", None), "Unknown");
+        assert_eq!(caller_label("route.tenant.example", None), "Unknown");
+        assert_eq!(caller_label("", Some("Pat Lee")), "Pat Lee");
         assert_eq!(
             caller_label("2000;phone-context=tenant.example@pbx", None),
             "2000"
