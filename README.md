@@ -485,6 +485,7 @@ The JWT signing secret (`auth.secret`) is never accepted as `api_key`.
 | `DELETE` | `/v1/devices/{id}` | Unregister device |
 | `DELETE` | `/v1/devices` | Unregister the caller's devices by `platform` (and `push_token`) |
 | `POST` | `/v1/devices/{id}/heartbeat` | Force a fresh SIP REGISTER after a network change |
+| `GET` | `/v1/push/apps/{bundle_id}` | Whether calls can be pushed to another app: `{"ios", "android"}`, 404 if not listed |
 
 Fields that end up in SIP messages are validated, and anything else gets
 `400`:
@@ -505,6 +506,18 @@ example, when a phone re-registers after failing back from another gateway
 instance. It never touches another user's
 devices: if another user has an active device with the same push token, both
 registrations are kept and a warning is logged.
+
+#### Other apps
+
+The gateway rings more than one app when `[push.apps."<bundle id>"]` lists them
+(see `gateway.example.toml`). A listed app has its own Firebase project (`fcm`),
+and reaches APNs with the main key (`use_main_apns = true`, same Apple team and
+environment) or its own (`apns`); it never falls back to the main app's
+credentials. Devices of a listed app and of the main app (every other
+`bundle_id`, or none) do not replace each other, so one extension can have both
+apps, each with its own SIP binding. Such an app asks
+`GET /v1/push/apps/{bundle_id}` first and registers only when its platform
+is `true`: a gateway that does not list it, or an older one, answers 404.
 
 `DELETE /v1/devices` takes `{"platform", "push_token"}` and removes the caller's own active devices of that platform (with that token; `push_token` is required for `ios`/`android`, optional for a watch, which matches by platform alone): SIP registration ended, pushes stopped, `200 {"removed": [ids]}` (`[]` when nothing matched, `400` for a bad platform or a phone with no token). The PBX calls it with a token it issued for the extension when an app unregisters a device. `GET`, `DELETE` and `heartbeat` answer `404` for a device that doesn't exist
 or isn't the caller's. `DELETE` answers `204` on success; `heartbeat` answers

@@ -65,6 +65,7 @@ pub fn build_router(
         .route("/v1/devices/{id}", get(get_device_status))
         .route("/v1/devices/{id}", delete(unregister_device))
         .route("/v1/devices/{id}/heartbeat", post(device_heartbeat))
+        .route("/v1/push/apps/{bundle_id}", get(app_push))
         // Call signaling
         .route("/v1/calls", post(make_call))
         .route("/v1/calls/cancel", post(cancel_call))
@@ -548,6 +549,8 @@ async fn register_device(
             &record.user_id,
             &record.sip_username,
             matches!(record.platform.as_str(), "watchos" | "wearos"),
+            record.bundle_id.as_deref(),
+            &state.push_manager.app_ids(),
         )
         .await
     {
@@ -620,6 +623,22 @@ async fn register_device(
         device_id,
         status: "registering".to_string(),
     }))
+}
+
+/// Whether this gateway can ring an app of `[push.apps]`:
+/// `{"ios": bool, "android": bool}`, or 404 for an app it does not list. An app
+/// other than the main one asks before it registers a device, since a
+/// registration here takes calls that no push would announce.
+async fn app_push(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+    Path(bundle_id): Path<String>,
+) -> Result<Json<crate::push::AppPush>, StatusCode> {
+    state
+        .push_manager
+        .app_push(&bundle_id)
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
 }
 
 // ── Device Status / Unregister ───────────────────────────────────────────────
@@ -1264,12 +1283,20 @@ mod tests {
     }
 
     async fn test_app_with(issuer_key: Option<&str>, sip: SipProxyManager) -> TestApp {
+        test_app_pushing(issuer_key, sip, PushManager::new_noop()).await
+    }
+
+    async fn test_app_pushing(
+        issuer_key: Option<&str>,
+        sip: SipProxyManager,
+        push: PushManager,
+    ) -> TestApp {
         let db = Database::connect_in_memory().await.unwrap();
         let handoff = Arc::new(HandoffManager::new());
         let router = build_router(
             db.clone(),
             Arc::new(sip),
-            Arc::new(PushManager::new_noop()),
+            Arc::new(push),
             handoff.clone(),
             JWT_SECRET.to_string(),
             3600,
@@ -2385,6 +2412,67 @@ Content-Length: 0\r\n\r\n";
             "alice's device must survive"
         );
         assert!(app.device_active(&new_dev).await);
+    }
+
+    /// Two apps on one extension ring side by side: neither app's phone
+    /// retires the other's, while a second phone of the same app still does.
+    #[tokio::test]
+    async fn a_listed_app_and_the_main_app_do_not_replace_each_other() {
+        const OTHER: &str = "com.example.other";
+        let app = test_app_pushing(
+            Some(ISSUER_KEY),
+            SipProxyManager::new(),
+            PushManager::new_noop().with_listed_app(OTHER),
+        )
+        .await;
+        let pbx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let jwt = auth::create_token("bob", JWT_SECRET, 3600).unwrap();
+        let register = |token: &'static str, bundle: Option<&'static str>| {
+            let body = serde_json::json!({
+                "platform": "android",
+                "push_token": token,
+                "bundle_id": bundle,
+                "sip_username": "1001",
+                "sip_password": "pw",
+                "sip_domain": "pbx.example.com",
+                "sip_registrar": "127.0.0.1",
+                "sip_port": pbx.local_addr().unwrap().port(),
+            });
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/v1/devices")
+                .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let app = &app;
+            async move {
+                let (status, resp) = app.send(req).await;
+                assert_eq!(status, StatusCode::OK, "{resp}");
+                let json: serde_json::Value = serde_json::from_str(&resp).unwrap();
+                json["device_id"].as_str().unwrap().to_string()
+            }
+        };
+        let main = register("main-1", None).await;
+        let other = register("other-1", Some(OTHER)).await;
+        assert!(app.device_active(&main).await && app.device_active(&other).await);
+
+        let main_2 = register("main-2", Some("com.solutions5060.aria")).await;
+        assert!(!app.device_active(&main).await);
+        assert!(app.device_active(&other).await && app.device_active(&main_2).await);
+
+        let other_2 = register("other-2", Some(OTHER)).await;
+        assert!(!app.device_active(&other).await);
+        assert!(app.device_active(&other_2).await && app.device_active(&main_2).await);
+
+        let path = format!("/v1/push/apps/{OTHER}");
+        let (status, body) = app.call(Method::GET, &path, "bob").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, r#"{"ios":false,"android":false}"#);
+        let (status, _) = app
+            .call(Method::GET, "/v1/push/apps/com.example.none", "bob")
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

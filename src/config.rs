@@ -105,6 +105,44 @@ pub struct PushConfig {
     pub apns: Option<ApnsConfig>,
     /// Firebase Cloud Messaging configuration
     pub fcm: Option<FcmConfig>,
+    /// Other apps this gateway rings, by bundle id or package name, e.g.
+    /// `[push.apps."com.example.other".fcm]`. A device that registers with a
+    /// `bundle_id` listed here is pushed to with that app's credentials and is
+    /// kept apart from the main app's devices on the same extension.
+    #[serde(default)]
+    pub apps: std::collections::BTreeMap<String, AppPushConfig>,
+}
+
+/// Push credentials of an app other than the gateway's main one.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppPushConfig {
+    /// The app belongs to the same Apple team as `[push.apns]` and is pushed
+    /// to with that key; the topic is the app's own bundle id.
+    #[serde(default)]
+    pub use_main_apns: bool,
+    /// An APNs key of the app's own (another team, or the other APNs
+    /// environment). Not together with `use_main_apns`.
+    #[serde(default)]
+    pub apns: Option<AppApnsConfig>,
+    /// The app's own Firebase project.
+    #[serde(default)]
+    pub fcm: Option<FcmConfig>,
+}
+
+/// `[push.apns]` without the bundle id, which is the app's key in
+/// `[push.apps]`.
+#[derive(Debug, Deserialize)]
+pub struct AppApnsConfig {
+    /// Path to APNs auth key (.p8 file)
+    pub key_path: String,
+    /// APNs Key ID
+    pub key_id: String,
+    /// Apple Team ID
+    pub team_id: String,
+    /// Use APNs sandbox (development) environment
+    #[serde(default)]
+    pub sandbox: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -231,6 +269,7 @@ impl GatewayConfig {
             push: PushConfig {
                 apns: None,
                 fcm: None,
+                apps: std::collections::BTreeMap::new(),
             },
             sip: SipConfig::default(),
             auth: AuthConfig {
@@ -396,6 +435,35 @@ mod tests {
             };
             assert!(cfg.resolve_fallback_registrar().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn other_apps_come_from_the_push_table() {
+        #[derive(Deserialize)]
+        struct Doc {
+            push: PushConfig,
+        }
+        let cfg: Doc = toml::from_str(
+            r#"
+            [push]
+            [push.apps."com.example.other"]
+            use_main_apns = true
+            [push.apps."com.example.other".fcm]
+            service_account_path = "/data/other.json"
+            project_id = "other-project"
+            "#,
+        )
+        .unwrap();
+        let app = &cfg.push.apps["com.example.other"];
+        assert!(app.use_main_apns && app.apns.is_none());
+        assert_eq!(app.fcm.as_ref().unwrap().project_id, "other-project");
+        let none: Doc = toml::from_str("[push]").unwrap();
+        assert!(none.push.apps.is_empty());
+        // A misspelled key must not leave an app silently without a provider.
+        assert!(
+            toml::from_str::<Doc>("[push.apps.\"com.example.other\"]\nuse_main_apn = true")
+                .is_err()
+        );
     }
 
     #[test]
