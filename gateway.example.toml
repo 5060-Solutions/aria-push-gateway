@@ -67,6 +67,22 @@ token_expiry_secs = 2592000
 # service_account_path = "/path/to/firebase-service-account.json"
 # project_id = "your-firebase-project-id"
 
+# Other apps this gateway rings, by bundle id / package name. A device that
+# registers with that `bundle_id` is pushed to with these credentials, and lives
+# next to the main app's device on the same extension. An app checks
+# GET /v1/push/apps/<bundle id> before it registers.
+# [push.apps."com.example.other"]
+# use_main_apns = true   # same Apple team as [push.apns]; topic <bundle id>.voip
+# # or a key of its own:
+# # [push.apps."com.example.other".apns]
+# # key_path = "/path/to/AuthKey_YYYYYYYYYY.p8"
+# # key_id = "YYYYYYYYYY"
+# # team_id = "YYYYYYYYYY"
+# # sandbox = false
+# [push.apps."com.example.other".fcm]
+# service_account_path = "/path/to/other-firebase-service-account.json"
+# project_id = "other-firebase-project-id"
+
 [push]
 # At least one provider (apns or fcm) should be configured.
 # The gateway will start without push configuration but won't

@@ -1,6 +1,6 @@
 //! Push notification delivery for iOS (APNs) and Android (FCM).
 
-use crate::config::PushConfig;
+use crate::config::{AppPushConfig, FcmConfig, PushConfig};
 use crate::db::DeviceRecord;
 use crate::sip::message;
 use serde::{Deserialize, Serialize};
@@ -137,8 +137,32 @@ fn fcm_token_due(expires_at: Option<i64>, now: i64) -> bool {
 pub struct PushManager {
     apns: Option<ApnsClient>,
     fcm: Option<FcmClient>,
+    /// Other apps with credentials of their own (`[push.apps]`), by bundle id
+    /// or package name.
+    apps: HashMap<String, AppClients>,
     /// Device records keyed by device_id — populated by the server when devices register.
     devices: RwLock<HashMap<String, DeviceRecord>>,
+}
+
+/// The push clients of one app of `[push.apps]`.
+struct AppClients {
+    apns: AppApns,
+    fcm: Option<FcmClient>,
+}
+
+/// How an app of `[push.apps]` reaches APNs.
+enum AppApns {
+    None,
+    /// With the main app's key (same Apple team), to its own topic.
+    Main,
+    Own(Box<ApnsClient>),
+}
+
+/// Which calls this gateway can push to an app, by platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AppPush {
+    pub ios: bool,
+    pub android: bool,
 }
 
 struct ApnsClient {
@@ -379,71 +403,177 @@ struct GoogleTokenResponse {
     expires_in: i64,
 }
 
+impl ApnsClient {
+    fn open(
+        key_path: &str,
+        key_id: &str,
+        team_id: &str,
+        bundle_id: &str,
+        sandbox: bool,
+    ) -> anyhow::Result<Self> {
+        let private_key_pem = std::fs::read(key_path)
+            .map_err(|e| anyhow::anyhow!("Failed to read APNs key: {}", e))?;
+        Ok(Self {
+            key_id: key_id.to_owned(),
+            team_id: team_id.to_owned(),
+            bundle_id: bundle_id.to_owned(),
+            host: if sandbox {
+                APNS_SANDBOX_HOST
+            } else {
+                APNS_HOST
+            }
+            .to_string(),
+            private_key_pem,
+            http: provider_client(true)?,
+            cached_jwt: RwLock::new(None),
+        })
+    }
+}
+
+impl FcmClient {
+    fn open(config: &FcmConfig) -> anyhow::Result<Self> {
+        let sa_data = std::fs::read_to_string(&config.service_account_path)
+            .map_err(|e| anyhow::anyhow!("Failed to read FCM service account: {}", e))?;
+        let service_account: serde_json::Value = serde_json::from_str(&sa_data)?;
+        let client_email = service_account["client_email"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Missing client_email in service account JSON"))?
+            .to_string();
+        let private_key_pem = service_account["private_key"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Missing private_key in service account JSON"))?
+            .to_string();
+        Ok(Self {
+            send_url: format!(
+                "https://fcm.googleapis.com/v1/projects/{}/messages:send",
+                config.project_id
+            ),
+            token_url: GOOGLE_TOKEN_URL.to_string(),
+            http: provider_client(false)?,
+            access_token: RwLock::new(None),
+            client_email,
+            private_key_pem,
+        })
+    }
+}
+
+impl AppClients {
+    fn open(id: &str, config: &AppPushConfig, main_apns: bool) -> anyhow::Result<Self> {
+        let apns = match (&config.apns, config.use_main_apns) {
+            (Some(_), true) => anyhow::bail!("set use_main_apns or apns, not both"),
+            (None, true) => {
+                anyhow::ensure!(main_apns, "use_main_apns needs [push.apns]");
+                AppApns::Main
+            }
+            (Some(c), false) => AppApns::Own(Box::new(ApnsClient::open(
+                &c.key_path,
+                &c.key_id,
+                &c.team_id,
+                id,
+                c.sandbox,
+            )?)),
+            (None, false) => AppApns::None,
+        };
+        Ok(Self {
+            apns,
+            fcm: config.fcm.as_ref().map(FcmClient::open).transpose()?,
+        })
+    }
+}
+
 impl PushManager {
     /// Create a no-op PushManager (used for outgoing calls where we don't need push).
     pub fn new_noop() -> Self {
         Self {
             apns: None,
             fcm: None,
+            apps: HashMap::new(),
             devices: RwLock::new(HashMap::new()),
         }
     }
 
     pub fn new(config: &PushConfig) -> anyhow::Result<Self> {
-        let apns = if let Some(ref apns_config) = config.apns {
-            let key_data = std::fs::read(&apns_config.key_path)
-                .map_err(|e| anyhow::anyhow!("Failed to read APNs key: {}", e))?;
-            Some(ApnsClient {
-                key_id: apns_config.key_id.clone(),
-                team_id: apns_config.team_id.clone(),
-                bundle_id: apns_config.bundle_id.clone(),
-                host: if apns_config.sandbox {
-                    APNS_SANDBOX_HOST
-                } else {
-                    APNS_HOST
-                }
-                .to_string(),
-                private_key_pem: key_data,
-                http: provider_client(true)?,
-                cached_jwt: RwLock::new(None),
-            })
-        } else {
-            None
-        };
+        let apns = config
+            .apns
+            .as_ref()
+            .map(|c| ApnsClient::open(&c.key_path, &c.key_id, &c.team_id, &c.bundle_id, c.sandbox))
+            .transpose()?;
+        let fcm = config.fcm.as_ref().map(FcmClient::open).transpose()?;
 
-        let fcm = if let Some(ref fcm_config) = config.fcm {
-            let sa_data = std::fs::read_to_string(&fcm_config.service_account_path)?;
-            let service_account: serde_json::Value = serde_json::from_str(&sa_data)?;
-
-            let client_email = service_account["client_email"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("Missing client_email in service account JSON"))?
-                .to_string();
-            let private_key_pem = service_account["private_key"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("Missing private_key in service account JSON"))?
-                .to_string();
-
-            Some(FcmClient {
-                send_url: format!(
-                    "https://fcm.googleapis.com/v1/projects/{}/messages:send",
-                    fcm_config.project_id
-                ),
-                token_url: GOOGLE_TOKEN_URL.to_string(),
-                http: provider_client(false)?,
-                access_token: RwLock::new(None),
-                client_email,
-                private_key_pem,
-            })
-        } else {
-            None
-        };
+        let mut apps = HashMap::new();
+        for (id, app) in &config.apps {
+            let clients = AppClients::open(id, app, apns.is_some())
+                .map_err(|e| anyhow::anyhow!("[push.apps.{id:?}]: {e}"))?;
+            apps.insert(id.clone(), clients);
+        }
 
         Ok(Self {
             apns,
             fcm,
+            apps,
             devices: RwLock::new(HashMap::new()),
         })
+    }
+
+    /// What this gateway can push to the app `bundle_id`, or `None` when
+    /// `[push.apps]` does not list it.
+    pub fn app_push(&self, bundle_id: &str) -> Option<AppPush> {
+        self.apps.get(bundle_id).map(|app| AppPush {
+            ios: match app.apns {
+                AppApns::None => false,
+                AppApns::Main => self.apns.is_some(),
+                AppApns::Own(_) => true,
+            },
+            android: app.fcm.is_some(),
+        })
+    }
+
+    /// The bundle ids of `[push.apps]`.
+    pub fn app_ids(&self) -> Vec<String> {
+        self.apps.keys().cloned().collect()
+    }
+
+    fn app_of(&self, device: &DeviceRecord) -> Option<&AppClients> {
+        self.apps.get(device.bundle_id.as_deref()?)
+    }
+
+    /// The APNs client for `device`'s app. A listed app never falls back to
+    /// the main app's key unless it is configured to use it.
+    fn apns_for(&self, device: &DeviceRecord) -> Result<&ApnsClient, PushError> {
+        match self.app_of(device) {
+            Some(app) => match &app.apns {
+                AppApns::None => None,
+                AppApns::Main => self.apns.as_ref(),
+                AppApns::Own(own) => Some(own.as_ref()),
+            },
+            None => self.apns.as_ref(),
+        }
+        .ok_or(PushError::NotConfigured("APNs"))
+    }
+
+    /// The FCM client for `device`'s app. A listed app never falls back to
+    /// the main app's project: its tokens belong to another one.
+    fn fcm_for(&self, device: &DeviceRecord) -> Result<&FcmClient, PushError> {
+        match self.app_of(device) {
+            Some(app) => app.fcm.as_ref(),
+            None => self.fcm.as_ref(),
+        }
+        .ok_or(PushError::NotConfigured("FCM"))
+    }
+
+    fn apns_clients(&self) -> impl Iterator<Item = &ApnsClient> {
+        self.apns
+            .iter()
+            .chain(self.apps.values().filter_map(|app| match &app.apns {
+                AppApns::Own(own) => Some(own.as_ref()),
+                AppApns::None | AppApns::Main => None,
+            }))
+    }
+
+    fn fcm_clients(&self) -> impl Iterator<Item = &FcmClient> {
+        self.fcm
+            .iter()
+            .chain(self.apps.values().filter_map(|app| app.fcm.as_ref()))
     }
 
     /// Register a device record for push routing.
@@ -510,7 +640,7 @@ impl PushManager {
             .alert_token
             .as_deref()
             .ok_or(PushError::NoAlertToken)?;
-        let apns = self.apns.as_ref().ok_or(PushError::NotConfigured("APNs"))?;
+        let apns = self.apns_for(device)?;
         let jwt = Self::get_apns_jwt(apns)
             .await
             .map_err(|e| PushError::Credentials(e.to_string()))?;
@@ -543,7 +673,7 @@ impl PushManager {
     }
 
     async fn send_fcm_alert(&self, device: &DeviceRecord, alert: &Alert) -> Result<(), PushError> {
-        let fcm = self.fcm.as_ref().ok_or(PushError::NotConfigured("FCM"))?;
+        let fcm = self.fcm_for(device)?;
         // The same FCM token serves calls and alerts.
         let token = device.alert_token.as_deref().unwrap_or(&device.push_token);
         let access_token = Self::get_fcm_token(fcm)
@@ -581,7 +711,7 @@ impl PushManager {
         caller_name: Option<&str>,
         extras: &IncomingCallExtras,
     ) -> Result<(), PushError> {
-        let apns = self.apns.as_ref().ok_or(PushError::NotConfigured("APNs"))?;
+        let apns = self.apns_for(device)?;
 
         let payload = apns_payload(call_token, caller_uri, caller_name, extras);
 
@@ -629,7 +759,7 @@ impl PushManager {
         caller_name: Option<&str>,
         extras: &IncomingCallExtras,
     ) -> Result<(), PushError> {
-        let fcm = self.fcm.as_ref().ok_or(PushError::NotConfigured("FCM"))?;
+        let fcm = self.fcm_for(device)?;
 
         let data = fcm_data(call_token, caller_uri, caller_name, extras);
 
@@ -816,7 +946,7 @@ impl PushManager {
     /// round trip to Google) while its INVITE waits for the push. The first
     /// refresh runs at once; the task ends when the manager is dropped.
     pub fn spawn_credential_refresh(self: &Arc<Self>) {
-        if self.apns.is_none() && self.fcm.is_none() {
+        if self.apns_clients().next().is_none() && self.fcm_clients().next().is_none() {
             return;
         }
         let manager = Arc::downgrade(self);
@@ -839,7 +969,7 @@ impl PushManager {
         let mut next = i64::MAX;
         let mut failed = false;
 
-        if let Some(apns) = &self.apns {
+        for apns in self.apns_clients() {
             let issued = apns.cached_jwt.read().await.as_ref().map(|(_, at)| *at);
             let issued = if apns_jwt_due(issued, now) {
                 match Self::mint_apns_jwt(apns, now).await {
@@ -858,7 +988,7 @@ impl PushManager {
             }
         }
 
-        if let Some(fcm) = &self.fcm {
+        for fcm in self.fcm_clients() {
             let expiry = |t: &Option<(String, i64)>| t.as_ref().map(|(_, exp)| *exp);
             let mut expires_at = expiry(&*fcm.access_token.read().await);
             if fcm_token_due(expires_at, now) {
@@ -964,6 +1094,21 @@ fn fcm_data(
 }
 
 #[cfg(test)]
+impl PushManager {
+    /// Lists `bundle_id` as an app of its own with no provider.
+    pub(crate) fn with_listed_app(mut self, bundle_id: &str) -> Self {
+        self.apps.insert(
+            bundle_id.to_owned(),
+            AppClients {
+                apns: AppApns::None,
+                fcm: None,
+            },
+        );
+        self
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn test_device(id: &str, platform: &str) -> DeviceRecord {
     let now = chrono::Utc::now();
     DeviceRecord {
@@ -1045,22 +1190,28 @@ pub(crate) mod mock {
             self.state.status.store(status, Ordering::SeqCst);
         }
 
+        /// A client of this mock with a valid cached access token.
+        pub(super) fn client(&self) -> FcmClient {
+            FcmClient {
+                send_url: format!("{}/v1/projects/test/messages:send", self.url),
+                token_url: format!("{}/token", self.url),
+                http: provider_client(false).unwrap(),
+                access_token: RwLock::new(Some((
+                    "test-access-token".into(),
+                    chrono::Utc::now().timestamp() + 3600,
+                ))),
+                client_email: String::new(),
+                private_key_pem: String::new(),
+            }
+        }
+
         /// An FCM-only manager pushing here, with a valid cached access
         /// token, that knows the Android device `device_id`.
         pub(crate) async fn manager(&self, device_id: &str) -> Arc<PushManager> {
             let manager = PushManager {
                 apns: None,
-                fcm: Some(FcmClient {
-                    send_url: format!("{}/v1/projects/test/messages:send", self.url),
-                    token_url: format!("{}/token", self.url),
-                    http: provider_client(false).unwrap(),
-                    access_token: RwLock::new(Some((
-                        "test-access-token".into(),
-                        chrono::Utc::now().timestamp() + 3600,
-                    ))),
-                    client_email: String::new(),
-                    private_key_pem: String::new(),
-                }),
+                fcm: Some(self.client()),
+                apps: HashMap::new(),
                 devices: RwLock::new(HashMap::new()),
             };
             manager
@@ -1743,5 +1894,84 @@ mod tests {
             let fcm = fcm_data("t", "2000@pbx", Some("Bob"), &extras);
             assert!(!fcm.contains_key("originateId") && !fcm.contains_key("originateTo"));
         }
+    }
+
+    const OTHER: &str = "com.example.other";
+
+    /// An app's Android calls go to its own Firebase project, and a listed app
+    /// without one is refused rather than pushed to with the main app's.
+    #[tokio::test]
+    async fn another_apps_calls_use_its_own_firebase_project() {
+        crate::sip::transport::install_default_crypto_provider();
+        let mut main = mock::MockFcm::start().await;
+        let mut other = mock::MockFcm::start().await;
+        let mut manager = PushManager::new_noop();
+        manager.fcm = Some(main.client());
+        manager.apps.insert(
+            OTHER.into(),
+            AppClients {
+                apns: AppApns::None,
+                fcm: Some(other.client()),
+            },
+        );
+        let mut manager = manager.with_listed_app("com.example.bare");
+        for (id, bundle) in [
+            ("main", None),
+            ("unlisted", Some("com.solutions5060.aria")),
+            ("other", Some(OTHER)),
+            ("bare", Some("com.example.bare")),
+        ] {
+            let mut device = test_device(id, "android");
+            device.bundle_id = bundle.map(str::to_owned);
+            manager.register_device(device).await;
+        }
+        let extras = IncomingCallExtras::default();
+        for id in ["main", "unlisted", "other"] {
+            manager
+                .send_incoming_call(id, id, "sip:100@example.com", None, &extras)
+                .await
+                .unwrap();
+        }
+        assert_eq!(main.delivered.recv().await.unwrap().0, "main");
+        assert_eq!(main.delivered.recv().await.unwrap().0, "unlisted");
+        assert_eq!(other.delivered.recv().await.unwrap().0, "other");
+        assert!(main.delivered.try_recv().is_err());
+        assert!(matches!(
+            manager
+                .send_incoming_call("bare", "bare", "sip:100@example.com", None, &extras)
+                .await,
+            Err(PushError::NotConfigured("FCM"))
+        ));
+
+        assert_eq!(
+            manager.app_push(OTHER),
+            Some(AppPush {
+                ios: false,
+                android: true
+            })
+        );
+        assert_eq!(manager.app_push("com.solutions5060.aria"), None);
+        // `use_main_apns` is worth nothing without a main key.
+        manager.apps.get_mut(OTHER).unwrap().apns = AppApns::Main;
+        assert!(!manager.app_push(OTHER).unwrap().ios);
+    }
+
+    #[test]
+    fn contradictory_app_credentials_refuse_to_start() {
+        let open = |toml: &str, main_apns| {
+            AppClients::open(OTHER, &toml::from_str(toml).unwrap(), main_apns).map(|_| ())
+        };
+        assert!(open("use_main_apns = true", true).is_ok());
+        assert!(open("use_main_apns = true", false).is_err());
+        assert!(open(
+            "use_main_apns = true\n[apns]\nkey_path='k'\nkey_id='i'\nteam_id='t'",
+            true
+        )
+        .is_err());
+        assert!(open(
+            "[fcm]\nservice_account_path='/nonexistent'\nproject_id='p'",
+            true
+        )
+        .is_err());
     }
 }

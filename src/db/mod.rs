@@ -450,20 +450,35 @@ impl Database {
     /// devices are never touched. A watch is its own device next to the
     /// extension's phone: `watch` limits the replacement to devices of the same
     /// kind, so registering a watch never retires the phone, nor the reverse.
+    /// In the same way an app of `[push.apps]` (`other_apps`, by bundle id) and
+    /// the main app are separate: only devices of the app `bundle_id` belongs
+    /// to are replaced.
     pub async fn deactivate_user_devices_for_sip_user(
         &self,
         user_id: &str,
         sip_username: &str,
         watch: bool,
+        bundle_id: Option<&str>,
+        other_apps: &[String],
     ) -> anyhow::Result<Vec<String>> {
+        // The listed app this device belongs to; '' is the main app, which is
+        // every bundle id that is not listed, and none.
+        let app = bundle_id
+            .filter(|b| other_apps.iter().any(|a| a == b))
+            .unwrap_or_default();
         let ids: Vec<String> = sqlx::query_scalar(
             "UPDATE devices SET active = FALSE, updated_at = CURRENT_TIMESTAMP \
              WHERE user_id = ? AND sip_username = ? AND active = TRUE \
-               AND (platform IN ('watchos', 'wearos')) = ? RETURNING id",
+               AND (platform IN ('watchos', 'wearos')) = ? \
+               AND (CASE WHEN bundle_id IN (SELECT value FROM json_each(?)) \
+                         THEN bundle_id ELSE '' END) = ? \
+             RETURNING id",
         )
         .bind(user_id)
         .bind(sip_username)
         .bind(watch)
+        .bind(serde_json::to_string(other_apps)?)
+        .bind(app)
         .fetch_all(&self.pool)
         .await?;
         if !ids.is_empty() {
