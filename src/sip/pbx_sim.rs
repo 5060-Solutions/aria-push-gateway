@@ -381,8 +381,13 @@ async fn a_tls_failure_never_falls_back_to_udp() {
     // domain also publishes UDP on the same port.
     let rogue = TestCa::new("Rogue CA");
     let trusted = TestCa::new("Aria test CA");
-    let n1 = Node::start(Some(rogue.acceptor(&["sip.test", "node1.sip.test"]))).await;
-    let udp = UdpSocket::bind(("127.0.0.1", n1.port)).await.unwrap();
+    // The node's TCP port is random; its UDP twin may be taken.
+    let (n1, udp) = loop {
+        let n1 = Node::start(Some(rogue.acceptor(&["sip.test", "node1.sip.test"]))).await;
+        if let Ok(udp) = UdpSocket::bind(("127.0.0.1", n1.port)).await {
+            break (n1, udp);
+        }
+    };
     let mut table = dns("_sips._tcp", &[("node1.sip.test", n1.port)]);
     table.srv.insert(
         "_sip._udp.sip.test".into(),

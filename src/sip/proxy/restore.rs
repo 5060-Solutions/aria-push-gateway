@@ -100,11 +100,13 @@ impl SipProxyManager {
         handoff: Arc<HandoffManager>,
     ) {
         restore_ended(db, &handoff).await;
-        let mut calls = load_calls(db).await;
+        let (mut calls, owed) = load_calls(db).await;
         // Reserved before any registration binds a port of its own.
         let sockets = reserve_sockets(&calls).await;
-        let targets = self.resolve_all(&devices, &calls).await;
+        let accounts = owed.iter().filter_map(|(_, account)| account.clone());
+        let targets = self.resolve_all(&devices, &calls, accounts).await;
         let mut installed = Vec::new();
+        self.send_owed(owed, &targets, &handoff).await;
 
         for device in devices {
             // Register push token so incoming calls can send notifications
@@ -156,13 +158,19 @@ impl SipProxyManager {
 
     /// Resolve every registrar the devices and calls need, all at once, so a
     /// slow lookup holds startup back once and not once per device.
-    async fn resolve_all(&self, devices: &[DeviceRecord], calls: &[Restorable]) -> Targets {
+    async fn resolve_all(
+        &self,
+        devices: &[DeviceRecord],
+        calls: &[Restorable],
+        others: impl Iterator<Item = SipAccountConfig>,
+    ) -> Targets {
         let mut lookups = tokio::task::JoinSet::new();
         let mut asked = std::collections::HashSet::new();
         let accounts = devices
             .iter()
             .map(DeviceRecord::sip_config)
-            .chain(calls.iter().map(|r| r.account.clone()));
+            .chain(calls.iter().map(|r| r.account.clone()))
+            .chain(others);
         for account in accounts {
             let key = target_key(&account);
             if !asked.insert(key.clone()) {
@@ -179,6 +187,47 @@ impl SipProxyManager {
             });
         }
         lookups.join_all().await.into_iter().collect()
+    }
+
+    /// Send the BYEs still owed for calls that are over. Such a call is never
+    /// made active again.
+    async fn send_owed(&self, owed: Vec<Owed>, targets: &Targets, handoff: &Arc<HandoffManager>) {
+        for (call, account) in owed {
+            let Some(cseq) = call.owed_bye else {
+                continue;
+            };
+            let name = match &account {
+                Some(account) => self.call_peers(account, call.pbx_addr, targets).1,
+                None => tls_server_name(&call.sip_domain, &call.sip_domain),
+            };
+            let Some(transport) = Transport::parse(&call.transport) else {
+                tracing::warn!(call_id = %call.call_id, "Saved call has an unknown transport");
+                continue;
+            };
+            let socket = match self.new_socket(transport).await {
+                Ok(socket) => socket,
+                Err(e) => {
+                    tracing::error!(call_id = %call.call_id, "No socket for an owed BYE: {e}");
+                    continue;
+                }
+            };
+            let mut local_addr = call.local_addr;
+            if let Some(flow) = socket.flow() {
+                flow.set_home(call.pbx_addr, name.clone());
+            } else if let Ok(port) = socket.local_addr().map(|a| a.port()) {
+                if let Some(ip) = Self::local_ip_towards(call.pbx_addr).await {
+                    local_addr = SocketAddr::new(ip, port);
+                }
+            }
+            let handoff = handoff.clone();
+            tokio::spawn(async move {
+                let reader = handoff.read_responses(socket.clone());
+                handoff
+                    .deliver_bye(call, cseq, socket, local_addr, name)
+                    .await;
+                reader.abort();
+            });
+        }
     }
 
     /// Restore calls that no registration's socket carries, with one receive
@@ -437,23 +486,34 @@ async fn restore_ended(db: &Database, handoff: &HandoffManager) {
     }
 }
 
-/// The saved calls worth bringing back. The others are deleted.
-async fn load_calls(db: &Database) -> Vec<Restorable> {
+/// A call that is over and owed a BYE, with its account if that still exists.
+type Owed = (SavedCall, Option<SipAccountConfig>);
+
+/// The saved calls worth bringing back, and the BYEs still owed. The other
+/// rows are deleted.
+async fn load_calls(db: &Database) -> (Vec<Restorable>, Vec<Owed>) {
+    let mut calls = Vec::new();
+    let mut owed = Vec::new();
     let rows = match db.list_calls().await {
         Ok(rows) => rows,
         Err(e) => {
             tracing::error!("Cannot read saved calls: {e}");
-            return Vec::new();
+            return (calls, owed);
         }
     };
     let oldest = chrono::Utc::now() - chrono::TimeDelta::hours(MAX_CALL_AGE_HOURS);
-    let mut calls = Vec::new();
     for (call_id, data) in rows {
         // The parse error is not logged: it can quote the session keys.
         let dropped = match serde_json::from_str::<SavedCall>(&data) {
             Err(_) => "its record is unreadable",
-            Ok(call) if call.created_at < oldest => "it is too old",
+            // A BYE is owed however old the call was: it may have been a long
+            // one.
+            Ok(call) if call.owed_bye.is_none() && call.created_at < oldest => "it is too old",
             Ok(call) => match account_of(db, &call).await {
+                Ok(account) if call.owed_bye.is_some() => {
+                    owed.push((call, account));
+                    continue;
+                }
                 Ok(Some(account)) => {
                     calls.push(Restorable { call, account });
                     continue;
@@ -470,7 +530,7 @@ async fn load_calls(db: &Database) -> Vec<Restorable> {
             tracing::error!(call_id = %call_id, "Cannot delete a saved call: {e}");
         }
     }
-    calls
+    (calls, owed)
 }
 
 /// The SIP account of a saved call: its device's, or the one the same user

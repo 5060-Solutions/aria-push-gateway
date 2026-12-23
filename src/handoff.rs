@@ -287,6 +287,7 @@ impl ActiveCall {
             transfer_pending: self.transfer_pending.load(Ordering::SeqCst),
             transfer: self.transfer_track().clone(),
             relayed: self.rtp_relay.is_some(),
+            owed_bye: None,
         }
     }
 
@@ -383,6 +384,11 @@ const OFFER_WRITE_WAIT: Duration = Duration::from_millis(250);
 
 /// How often a restored call the PBX cannot reach is checked again.
 const RECHECK_INTERVAL: Duration = Duration::from_secs(90);
+
+/// A dialog changing form at the PBX (a transfer, a page, click-to-call) can
+/// for a moment be in none of its tables: a call is over only when the check is
+/// disowned twice, this far apart.
+const CONFIRM_DELAY: Duration = Duration::from_secs(5);
 
 /// The state of one SIP dialog between the gateway and the PBX, from the
 /// gateway's point of view (RFC 3261 §12).
@@ -997,6 +1003,41 @@ fn lock_refers(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Hand `response` to the client transaction it answers, if it arrived on
+/// that transaction's socket. Returns whether it is one of ours.
+fn complete_transaction(
+    refers: &std::sync::Mutex<PendingRefers>,
+    response: &str,
+    socket: &Arc<crate::sip::transport::SipSocket>,
+) -> bool {
+    let (Some(status), Some(branch)) = (
+        message::parse_status_code(response),
+        message::extract_via_branch(response),
+    ) else {
+        return false;
+    };
+    let mut refers = lock_refers(refers);
+    if status < 200 {
+        // A provisional response for a transaction of ours is ours.
+        return refers.contains_key(&branch);
+    }
+    let slot = match refers.get(&branch) {
+        Some((_, owner)) if Arc::ptr_eq(owner, socket) => refers.remove(&branch),
+        Some(_) => {
+            tracing::warn!(%branch, "REFER response arrived on the wrong socket — ignored");
+            None
+        }
+        None => None,
+    };
+    match slot {
+        Some((tx, _)) => {
+            let _ = tx.send(response.to_string());
+            true
+        }
+        None => false,
+    }
+}
+
 /// What happens to a call's transfer claim when `transfer_call` stops.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClaimMode {
@@ -1043,6 +1084,7 @@ impl Drop for TransferClaim {
                     self.call_id.clone(),
                     self.consult.clone(),
                     self.timeout,
+                    false,
                 ));
             }
             ClaimMode::Keep => {}
@@ -1061,6 +1103,8 @@ async fn watch_transfer_outcome(
     call_id: String,
     consult: Option<String>,
     timeout: Duration,
+    // Waiting again, after a restart, for a transfer already under way.
+    resumed: bool,
 ) {
     let ids: Vec<String> = std::iter::once(call_id).chain(consult).collect();
     let generations: Vec<Option<u64>> = {
@@ -1071,7 +1115,7 @@ async fn watch_transfer_outcome(
                 let mut track = call.transfer_track();
                 track.generation += 1;
                 track.progress = TransferProgress::Pending;
-                track.notified = false;
+                track.notified &= resumed;
                 Some(track.generation)
             })
             .collect()
@@ -1111,19 +1155,6 @@ async fn watch_transfer_outcome(
             }
         }
     });
-}
-
-/// Removes a client transaction's response slot when dropped (owned form,
-/// for spawned tasks).
-struct OwnedSlot {
-    refers: Arc<std::sync::Mutex<PendingRefers>>,
-    branch: String,
-}
-
-impl Drop for OwnedSlot {
-    fn drop(&mut self) {
-        lock_refers(&self.refers).remove(&self.branch);
-    }
 }
 
 /// Removes a REFER transaction's response slot when dropped.
@@ -1197,6 +1228,8 @@ pub struct HandoffManager {
         std::sync::Mutex<HashMap<String, std::sync::Weak<crate::sip::transport::SipSocket>>>,
     probe_timeout: Duration,
     recheck_interval: Duration,
+    /// How long after a disowned check the PBX is asked again.
+    confirm_delay: Duration,
 }
 
 /// Why accepting a call failed.
@@ -1355,6 +1388,7 @@ impl HandoffManager {
             registration_sockets: Default::default(),
             probe_timeout: transaction::TIMEOUT,
             recheck_interval: RECHECK_INTERVAL,
+            confirm_delay: CONFIRM_DELAY,
         }
     }
 
@@ -1378,6 +1412,12 @@ impl HandoffManager {
     pub fn with_probe_timing(mut self, timeout: Duration, recheck: Duration) -> Self {
         self.probe_timeout = timeout;
         self.recheck_interval = recheck;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_confirm_delay(mut self, delay: Duration) -> Self {
+        self.confirm_delay = delay;
         self
     }
 
@@ -1429,7 +1469,7 @@ impl HandoffManager {
 
     /// Shorten the wait for the first refer NOTIFY (tests only).
     #[cfg(test)]
-    fn with_refer_notify_timeout(mut self, timeout: Duration) -> Self {
+    pub(crate) fn with_refer_notify_timeout(mut self, timeout: Duration) -> Self {
         self.refer_notify_timeout = timeout;
         self
     }
@@ -2247,7 +2287,7 @@ impl HandoffManager {
     }
 
     /// Mobile app hangs up — send BYE to PBX.
-    pub async fn hangup_call(&self, call_token: &str) -> anyhow::Result<()> {
+    pub async fn hangup_call(self: &Arc<Self>, call_token: &str) -> anyhow::Result<()> {
         self.settle_accepts().await;
         let call_id = {
             let map = self.token_to_call_id.read().await;
@@ -2264,7 +2304,7 @@ impl HandoffManager {
     /// relay and drop its token mapping. If `ended_reason` is set, the call
     /// is also recorded as ended so the mobile app sees it when polling.
     async fn end_call_with_bye(
-        &self,
+        self: &Arc<Self>,
         call_id: &str,
         ended_reason: Option<&str>,
     ) -> anyhow::Result<()> {
@@ -2272,9 +2312,28 @@ impl HandoffManager {
     }
 
     /// [`Self::end_call_with_bye`], or without the BYE when the PBX no longer
-    /// has the dialog.
+    /// has the dialog. Returns once the call is over for the app and for a
+    /// restart; the BYE goes on in the background. The work runs in its own
+    /// task, so a caller that goes away (the app disconnecting) never leaves
+    /// it half done.
     async fn end_call(
-        &self,
+        self: &Arc<Self>,
+        call_id: &str,
+        ended_reason: Option<&str>,
+        send_bye: bool,
+    ) -> anyhow::Result<()> {
+        let this = Arc::clone(self);
+        let call_id = call_id.to_string();
+        let ended_reason = ended_reason.map(str::to_string);
+        tokio::spawn(async move {
+            this.finish_call(&call_id, ended_reason.as_deref(), send_bye)
+                .await
+        })
+        .await?
+    }
+
+    async fn finish_call(
+        self: &Arc<Self>,
         call_id: &str,
         ended_reason: Option<&str>,
         send_bye: bool,
@@ -2298,24 +2357,10 @@ impl HandoffManager {
 
         let call = call.ok_or_else(|| anyhow::anyhow!("Call not active"))?;
 
-        let sent = if send_bye {
-            let reg = call.proxy_reg.read().await;
-            let branch = message::generate_branch();
-            let bye = build_in_dialog_request(
-                "BYE",
-                &call.dialog,
-                call.next_cseq(),
-                reg.local_addr,
-                &branch,
-                "",
-            );
-            let socket = reg.socket.clone();
-            drop(reg);
-            tracing::info!(call_id = %call_id, "Sending BYE to PBX");
-            self.send_bye(&socket, call.pbx_addr, bye, branch).await
-        } else {
-            Ok(())
-        };
+        // The call may be held on for its BYE: nothing may go on waiting for
+        // it.
+        lock_media(&call.media_queue).next = None;
+        *call.ack_wait() = None;
 
         // Stop RTP relay
         if let Some(ref relay) = call.rtp_relay {
@@ -2332,10 +2377,145 @@ impl HandoffManager {
             originate_refer: call.originate_refer().clone(),
             cancel_reason: None,
         });
-        self.record_ended(Some(call_id), tokens, info).await;
+        if !send_bye {
+            self.record_ended(Some(call_id), tokens, info).await;
+            return Ok(());
+        }
 
-        sent?;
+        // The BYE is owed, on record, before anyone is told the call is over.
+        let cseq = call.next_cseq();
+        let owed = call.saved().owing_bye(cseq);
+        if let Some(store) = &self.store {
+            store.save(owed.clone());
+        }
+        // The row stays until the BYE is done with.
+        self.record_ended(None, tokens, info).await;
+        self.flush_soon(call_id).await;
+
+        let (socket, local_addr, tls_name) = {
+            let reg = call.proxy_reg.read().await;
+            (
+                reg.socket.clone(),
+                reg.local_addr,
+                reg.tls_name_for(call.pbx_addr),
+            )
+        };
+        tracing::info!(call_id = %call_id, "Sending BYE to PBX");
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            // The call is held until the BYE is done with: its receive loop
+            // lasts as long as it does.
+            let _call = call;
+            this.deliver_bye(owed, cseq, socket, local_addr, tls_name)
+                .await;
+        });
         Ok(())
+    }
+
+    /// Wait, briefly, for queued state to be written.
+    async fn flush_soon(&self, call_id: &str) {
+        if tokio::time::timeout(OFFER_WRITE_WAIT, self.flush())
+            .await
+            .is_err()
+        {
+            tracing::error!(call_id = %call_id, "The call's state is not written yet");
+        }
+    }
+
+    /// Put on record that `call` is over and is owed a BYE, for a sender of
+    /// its own (which then calls [`Self::bye_settled`]).
+    pub async fn owe_bye(&self, call: SavedCall) {
+        let call_id = call.call_id.clone();
+        if let Some(store) = &self.store {
+            store.save(call);
+        }
+        self.flush_soon(&call_id).await;
+    }
+
+    /// The BYE owed for `call_id` was answered, or given up on.
+    pub fn bye_settled(&self, call_id: &str) {
+        if let Some(store) = &self.store {
+            store.end(Some(call_id.to_string()), Vec::new());
+        }
+    }
+
+    /// Send the BYE owed by `owed` until it is answered or 64·T1 passes, on a
+    /// new connection if the one given cannot carry it.
+    pub async fn deliver_bye(
+        &self,
+        owed: SavedCall,
+        cseq: u32,
+        mut socket: Arc<crate::sip::transport::SipSocket>,
+        local_addr: SocketAddr,
+        tls_name: String,
+    ) {
+        let dest = owed.pbx_addr;
+        let deadline = tokio::time::Instant::now() + transaction::TIMEOUT;
+        let mut backoff = SIP_T1;
+        let mut reader = None;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                tracing::warn!(call_id = %owed.call_id, "Our BYE could not be sent");
+                break;
+            }
+            let connected = match socket.flow() {
+                Some(flow) => flow.connect_home().await,
+                None => Ok(()),
+            };
+            if connected.is_ok() {
+                let local_addr = socket
+                    .flow()
+                    .and_then(|f| f.local_addr())
+                    .unwrap_or(local_addr);
+                let branch = message::generate_branch();
+                let bye =
+                    build_in_dialog_request("BYE", &owed.dialog, cseq, local_addr, &branch, "");
+                match self
+                    .transaction(&socket, dest, &bye, &branch, remaining, &mut false)
+                    .await
+                {
+                    Ok(_) => break,
+                    Err(TransferError::Timeout) => {
+                        tracing::warn!(call_id = %owed.call_id, "No response to our BYE");
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::debug!(call_id = %owed.call_id, "Failed to send our BYE: {e}");
+                    }
+                }
+            }
+            // A registration's connection is never pointed elsewhere, and a
+            // call's own that closed does not reconnect: use a new one.
+            if let Some(flow) = socket.flow().filter(|f| !f.has_home()) {
+                socket = Arc::new(crate::sip::transport::SipSocket::stream(
+                    flow.sibling(dest, tls_name.clone()),
+                ));
+                reader = Some(self.read_responses(socket.clone()));
+            }
+            tokio::time::sleep(backoff.min(remaining)).await;
+            backoff = (backoff * 2).min(SIP_T2);
+        }
+        if let Some(reader) = reader {
+            reader.abort();
+        }
+        self.bye_settled(&owed.call_id);
+    }
+
+    /// Complete our transactions with what arrives on `socket`.
+    pub fn read_responses(
+        &self,
+        socket: Arc<crate::sip::transport::SipSocket>,
+    ) -> tokio::task::JoinHandle<()> {
+        let refers = Arc::clone(&self.pending_refers);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 65535];
+            while let Ok((len, _)) = socket.recv_from(&mut buf).await {
+                if let Ok(text) = std::str::from_utf8(&buf[..len]) {
+                    complete_transaction(&refers, text, &socket);
+                }
+            }
+        })
     }
 
     /// Drop the tokens that name `call_id` and return them.
@@ -2350,38 +2530,6 @@ impl HandoffManager {
             map.remove(token);
         }
         tokens
-    }
-
-    /// Send a BYE as a non-INVITE client transaction: retransmit it (Timers
-    /// E/F) until the PBX answers or 64·T1 passes. The task owns the socket,
-    /// so it stays open until the transaction completes; the caller only
-    /// waits for the first send.
-    async fn send_bye(
-        &self,
-        socket: &Arc<crate::sip::transport::SipSocket>,
-        dest: SocketAddr,
-        bye: String,
-        branch: String,
-    ) -> std::io::Result<()> {
-        let (tx, rx) = oneshot::channel();
-        lock_refers(&self.pending_refers).insert(branch.clone(), (tx, socket.clone()));
-        if let Err(e) = socket.send_to(bye.as_bytes(), dest).await {
-            lock_refers(&self.pending_refers).remove(&branch);
-            return Err(e);
-        }
-        let refers = Arc::clone(&self.pending_refers);
-        let socket = socket.clone();
-        tokio::spawn(async move {
-            let _slot = OwnedSlot { refers, branch };
-            tokio::time::sleep(transaction::T1).await;
-            let mut rx = rx;
-            if rx.try_recv() == Err(oneshot::error::TryRecvError::Empty)
-                && !transaction::retransmit_until(&socket, dest, &bye, transaction::T2, rx).await
-            {
-                tracing::warn!("No response to our BYE");
-            }
-        });
-        Ok(())
     }
 
     /// Whether `request` belongs to `call` and arrived on a socket that may
@@ -2680,14 +2828,16 @@ impl HandoffManager {
                 // Stay claimed until the NOTIFY/BYE resolves the transfer.
                 claim.mode = ClaimMode::Keep;
                 tracing::info!(call_id = %call_id, "PBX accepted REFER");
-                self.watch_transfer(&call_id, claim.consult.clone()).await;
+                self.watch_transfer(&call_id, claim.consult.clone(), false)
+                    .await;
             }
             Err(TransferError::Timeout) => {
                 // The PBX may still have acted on it: resolve via NOTIFY,
                 // BYE or the outcome timeout.
                 claim.mode = ClaimMode::Keep;
                 tracing::warn!(call_id = %call_id, "No final response to REFER — outcome pending");
-                self.watch_transfer(&call_id, claim.consult.clone()).await;
+                self.watch_transfer(&call_id, claim.consult.clone(), false)
+                    .await;
             }
             Err(e) => {
                 claim.mode = ClaimMode::Release;
@@ -2783,6 +2933,11 @@ impl HandoffManager {
     /// it).
     async fn run_media_updates(&self, call_id: &str) {
         loop {
+            // A restored call connects first, so the request names the
+            // connection it goes on.
+            if let Err(e) = self.connect_restored(call_id).await {
+                tracing::debug!(call_id = %call_id, "Cannot reconnect to the PBX: {e}");
+            }
             let (waiter, dialog, pbx_addr, proxy_reg, contact, offer, cseq) = {
                 let active = self.active.read().await;
                 let Some(call) = active.get(call_id) else {
@@ -2843,15 +2998,26 @@ impl HandoffManager {
         let invite = build_reinvite(dialog, cseq, local_addr, &branch, contact, offer);
         message::warn_if_sdes_in_clear(socket.transport(), call_id, offer, "re-INVITE to PBX");
 
+        let mut sent = false;
         let response = match self
-            .refer_transaction(&socket, pbx_addr, &invite, &branch)
+            .transaction(
+                &socket,
+                pbx_addr,
+                &invite,
+                &branch,
+                REFER_TIMEOUT,
+                &mut sent,
+            )
             .await
         {
             Ok(response) => response,
             // The outcome is unknown: the offer stays.
             Err(TransferError::Timeout) => return Err(MediaUpdateError::Timeout),
             Err(other) => {
-                self.withdraw_offer(call_id).await;
+                // Once it has gone out the PBX may have taken it.
+                if !sent {
+                    self.withdraw_offer(call_id).await;
+                }
                 return Err(MediaUpdateError::Send(other.to_string()));
             }
         };
@@ -2948,7 +3114,7 @@ impl HandoffManager {
         refer: &str,
         branch: &str,
     ) -> Result<String, TransferError> {
-        self.transaction(socket, pbx_addr, refer, branch, REFER_TIMEOUT)
+        self.transaction(socket, pbx_addr, refer, branch, REFER_TIMEOUT, &mut false)
             .await
     }
 
@@ -2960,6 +3126,7 @@ impl HandoffManager {
         request: &str,
         branch: &str,
         timeout: Duration,
+        sent: &mut bool,
     ) -> Result<String, TransferError> {
         let (tx, mut rx) = oneshot::channel();
         lock_refers(&self.pending_refers).insert(branch.to_string(), (tx, socket.clone()));
@@ -2974,6 +3141,7 @@ impl HandoffManager {
             if let Err(e) = socket.send_to(request.as_bytes(), pbx_addr).await {
                 break Err(TransferError::Send(e.to_string()));
             }
+            *sent = true;
             let wait =
                 interval.min(deadline.saturating_duration_since(tokio::time::Instant::now()));
             match tokio::time::timeout(wait, &mut rx).await {
@@ -2998,34 +3166,7 @@ impl HandoffManager {
         response: &str,
         socket: &Arc<crate::sip::transport::SipSocket>,
     ) -> bool {
-        let (Some(status), Some(branch)) = (
-            message::parse_status_code(response),
-            message::extract_via_branch(response),
-        ) else {
-            return false;
-        };
-        if status < 200 {
-            // A provisional response for a transaction of ours is ours.
-            return lock_refers(&self.pending_refers).contains_key(&branch);
-        }
-        let slot = {
-            let mut refers = lock_refers(&self.pending_refers);
-            match refers.get(&branch) {
-                Some((_, owner)) if Arc::ptr_eq(owner, socket) => refers.remove(&branch),
-                Some(_) => {
-                    tracing::warn!(%branch, "REFER response arrived on the wrong socket — ignored");
-                    None
-                }
-                None => None,
-            }
-        };
-        match slot {
-            Some((tx, _)) => {
-                let _ = tx.send(response.to_string());
-                true
-            }
-            None => false,
-        }
+        complete_transaction(&self.pending_refers, response, socket)
     }
 
     /// [`Self::handle_refer_response_on`] on the REFER's own socket (tests).
@@ -3045,13 +3186,14 @@ impl HandoffManager {
     /// NOTIFY arrives within the timeout, the transfer is reported failed
     /// with 408 and the call (and `consult`, for an attended transfer) is
     /// released for another attempt.
-    async fn watch_transfer(&self, call_id: &str, consult: Option<String>) {
+    async fn watch_transfer(&self, call_id: &str, consult: Option<String>, resumed: bool) {
         watch_transfer_outcome(
             Arc::clone(&self.active),
             self.store.clone(),
             call_id.to_string(),
             consult,
             self.refer_notify_timeout,
+            resumed,
         )
         .await;
     }
@@ -3071,7 +3213,7 @@ impl HandoffManager {
     /// Returns whether the NOTIFY belongs to a dialog owned by `socket`
     /// (Call-ID and both tags); the caller answers 481 when it doesn't.
     pub async fn handle_notify_on(
-        &self,
+        self: &Arc<Self>,
         call_id: &str,
         notify: &str,
         socket: &Arc<crate::sip::transport::SipSocket>,
@@ -3148,7 +3290,7 @@ impl HandoffManager {
 
     /// [`Self::handle_notify_on`] on the call's own socket (tests only).
     #[cfg(test)]
-    pub async fn handle_notify(&self, call_id: &str, notify: &str) {
+    pub async fn handle_notify(self: &Arc<Self>, call_id: &str, notify: &str) {
         let socket = self
             .active
             .read()
@@ -3325,34 +3467,58 @@ impl HandoffManager {
             .await
             .get(&call_id)
             .and_then(|c| c.socket.flow().map(|f| f.failures()));
+        // Grows while questions fail to get through, and only an answer
+        // resets it: a PBX that takes a connection and closes it is not asked
+        // in a tight loop.
         let mut backoff = SIP_T1;
+        // Whether the last check was disowned (`unknown`, or 481). Anything
+        // else in between, silence included, starts over.
+        let mut disowned = false;
         loop {
-            let wait = match self.check_dialog(&call_id).await {
+            let was_disowned = std::mem::take(&mut disowned);
+            let (wait, unsent) = match self.check_dialog(&call_id).await {
                 Check::Over => return,
-                Check::Asked => {
+                Check::Disowned if was_disowned => {
+                    tracing::info!(call_id = %call_id, "Restored call is over at the PBX");
+                    if let Err(e) = self
+                        .end_call(&call_id, Some("bye_from_remote"), false)
+                        .await
+                    {
+                        tracing::debug!(call_id = %call_id, "Call ended during the check: {e}");
+                    }
+                    return;
+                }
+                Check::Disowned => {
+                    // Not to be hurried by a connection that drops meanwhile.
+                    disowned = true;
                     backoff = SIP_T1;
-                    self.recheck_interval
+                    tokio::time::sleep(self.confirm_delay).await;
+                    continue;
                 }
-                Check::Unsent => {
-                    let wait = backoff.min(self.recheck_interval);
-                    backoff = (backoff * 2).min(self.recheck_interval);
-                    wait
+                Check::Answered => {
+                    backoff = SIP_T1;
+                    (self.recheck_interval, false)
                 }
+                Check::Silent => (self.recheck_interval, false),
+                Check::Unsent => (backoff.min(self.recheck_interval), true),
             };
             let replaced = async {
                 if let Some(failures) = failures.as_mut() {
                     if failures.changed().await.is_ok() {
-                        // Not at once, lest a PBX that closes every
-                        // connection is asked in a tight loop.
-                        tokio::time::sleep(SIP_T1).await;
                         return;
                     }
                 }
                 std::future::pending().await
             };
-            tokio::select! {
-                _ = tokio::time::sleep(wait) => {}
-                _ = replaced => {}
+            let lost = tokio::select! {
+                _ = tokio::time::sleep(wait) => false,
+                () = replaced => true,
+            };
+            if lost {
+                tokio::time::sleep(backoff).await;
+            }
+            if lost || unsent {
+                backoff = (backoff * 2).min(self.recheck_interval.max(SIP_T1));
             }
         }
     }
@@ -3375,7 +3541,7 @@ impl HandoffManager {
                 None => None,
             }
         };
-        self.watch_transfer(call_id, consult).await;
+        self.watch_transfer(call_id, consult, true).await;
     }
 
     /// Connect a restored stream call and put the connection's address in its
@@ -3385,7 +3551,8 @@ impl HandoffManager {
             Some(call) => (call.socket.clone(), call.proxy_reg.clone()),
             None => return Ok(()),
         };
-        let Some(flow) = socket.flow() else {
+        // Only a restored call has a connection of its own to keep up.
+        let Some(flow) = socket.flow().filter(|f| f.has_home()) else {
             return Ok(());
         };
         flow.connect_home().await?;
@@ -3406,9 +3573,9 @@ impl HandoffManager {
     }
 
     /// Ask the PBX about a dialog with an OPTIONS inside it, which also shows
-    /// it where we now are. The call ends only if the PBX says it does not
-    /// know the dialog, or answers 481.
-    async fn check_dialog(&self, call_id: &str) -> Check {
+    /// it where we now are. It is disowned if the PBX says it does not know
+    /// the dialog, or answers 481; [`Self::check_restored`] decides.
+    async fn check_dialog(self: &Arc<Self>, call_id: &str) -> Check {
         if let Err(e) = self.connect_restored(call_id).await {
             tracing::debug!(call_id = %call_id, "Cannot reconnect to the PBX: {e}");
             return if self.active.read().await.contains_key(call_id) {
@@ -3461,27 +3628,25 @@ impl HandoffManager {
             }
             std::future::pending().await
         };
+        let mut sent = false;
         let answered = tokio::select! {
             biased;
             () = broken => return Check::Unsent,
-            answered = self.transaction(&socket, pbx_addr, &options, &branch, self.probe_timeout) => answered,
+            answered = self.transaction(&socket, pbx_addr, &options, &branch, self.probe_timeout, &mut sent) => answered,
         };
         let response = match answered {
             Ok(response) => response,
             Err(TransferError::Send(_)) => return Check::Unsent,
-            Err(_) => return Check::Asked,
+            Err(_) => return Check::Silent,
         };
         let unknown = message::parse_status_code(&response) == Some(481)
             || message::extract_header(&response, "X-Aria-Dialog")
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("unknown"));
-        if !unknown {
-            return Check::Asked;
+        if unknown {
+            Check::Disowned
+        } else {
+            Check::Answered
         }
-        tracing::info!(call_id = %call_id, "Restored call is over at the PBX");
-        if let Err(e) = self.end_call(call_id, Some("bye_from_remote"), false).await {
-            tracing::debug!(call_id = %call_id, "Restored call already gone: {e}");
-        }
-        Check::Over
     }
 }
 
@@ -3489,8 +3654,12 @@ impl HandoffManager {
 enum Check {
     /// The call is no longer active.
     Over,
-    /// The PBX was asked; the call stays.
-    Asked,
+    /// The PBX answered; the call stays.
+    Answered,
+    /// The PBX answered that it has no such dialog.
+    Disowned,
+    /// The PBX was asked and said nothing; the call stays.
+    Silent,
     /// The question could not be sent; the call stays.
     Unsent,
 }

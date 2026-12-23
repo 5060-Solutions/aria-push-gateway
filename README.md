@@ -406,12 +406,20 @@ delays a call.
   the gateway accepts.
 - **The check:** an in-dialog `OPTIONS` with the current Contact, sent once the
   call's connection is up (and its device has registered, for at most 5 s),
-  again when that connection is replaced, and every 90 seconds. aria-cloud-pbx
-  answers with `X-Aria-Dialog: known` or `unknown`. Only `unknown`, or `481`,
-  ends the call (`bye_from_remote`); silence, a send error, a missing header
-  and every other status keep it, and no BYE is sent for them. The app ends a
+  again when that connection is replaced, and every 90 seconds. Attempts that
+  get no answer back off, up to that interval. aria-cloud-pbx
+  answers with `X-Aria-Dialog: known` or `unknown`. Only two `unknown` (or
+  `481`) answers in a row, the second asked 5 seconds after the first, end the
+  call (`bye_from_remote`): a dialog changing form at the PBX can be missing for
+  a moment. Silence, a send error, a missing header and every other status keep
+  the call and start the count over, and no BYE is sent. The app ends a
   call whose audio has stopped by its own rule. The next CSeq jumps ahead by
   100, in case the last writes were lost.
+- **Hanging up:** when the gateway ends a call, the app is answered at once and
+  the BYE is sent in the background, for up to 32 seconds, over a new
+  connection if the old one failed. Until it is answered or given up on, the
+  call's row says only that a BYE is owed (no session, no keys), so a gateway
+  stopped in that time sends it after the restart and never restores the call.
 - **A media update in flight:** the offer is saved before it is sent. After a
   crash before the answer, the offer is the session restored: the phone has
   moved to it, and the PBX may have accepted it.
@@ -424,11 +432,11 @@ delays a call.
 
 The database holds SIP passwords and, while a call is up, its session
 description with the SRTP keys. The gateway makes the file readable by its
-owner only, deletes a call's row when the call ends and overwrites deleted
-data. Treat backups of it as secrets.
+owner only, drops a call's session from its row when the call ends, deletes the
+row once any BYE is done with, and overwrites deleted data. Treat backups of it as secrets.
 
 On `SIGTERM` or `SIGINT` the gateway writes what is queued and exits; it does
-not wait for calls.
+not wait for calls or for unanswered BYEs.
 
 ## Deploying
 

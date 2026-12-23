@@ -34,6 +34,11 @@ impl Site {
             .unwrap()
             .local_addr()
             .unwrap();
+        (self.start_on(http), http)
+    }
+
+    /// Start a gateway listening on `http`; returns its index.
+    fn start_on(&mut self, http: SocketAddr) -> usize {
         let config = self.dir.join(format!("{}.toml", http.port()));
         std::fs::write(
             &config,
@@ -56,7 +61,7 @@ impl Site {
             .spawn()
             .unwrap();
         self.processes.push(child);
-        (self.processes.len() - 1, http)
+        self.processes.len() - 1
     }
 
     /// The exit code of process `index` and its output, if it ends in `within`.
@@ -181,4 +186,39 @@ async fn startup_and_sigterm_do_not_wait_for_a_silent_pbx() {
     healthy(http, Duration::from_secs(2)).await;
     let (code, output) = site.terminate(second).expect("did not stop");
     assert_eq!(code, Some(0), "{output}");
+}
+
+#[tokio::test]
+async fn a_killed_gateway_leaves_the_database_free() {
+    let mut site = Site::new();
+    let (first, http) = site.start();
+    healthy(http, Duration::from_secs(10)).await;
+    site.processes[first].kill().unwrap();
+    site.processes[first].wait().unwrap();
+    let (_, http) = site.start();
+    healthy(http, Duration::from_secs(10)).await;
+}
+
+#[tokio::test]
+async fn a_gateway_whose_port_is_taken_fails_before_it_restores() {
+    let pbx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    pbx.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut site = Site::new();
+    let (first, http) = site.start();
+    healthy(http, Duration::from_secs(10)).await;
+    register_device(http, "udp", pbx.local_addr().unwrap().port()).await;
+    let mut buf = [0u8; 4096];
+    pbx.recv_from(&mut buf).unwrap();
+    site.terminate(first).expect("did not stop");
+    pbx.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    while pbx.recv_from(&mut buf).is_ok() {}
+
+    let _taken = TcpListener::bind(http).unwrap();
+    let second = site.start_on(http);
+    let (code, _) = site
+        .exit(second, Duration::from_secs(5))
+        .expect("kept running");
+    assert_ne!(code, Some(0));
+    assert!(pbx.recv_from(&mut buf).is_err(), "it sent SIP first");
 }

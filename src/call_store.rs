@@ -51,9 +51,27 @@ pub struct SavedCall {
     pub transfer: TransferTrack,
     /// The call's media went through this process, so it died with it.
     pub relayed: bool,
+    /// The call is over and a BYE with this CSeq is owed to the PBX. Such a
+    /// record keeps no session.
+    pub owed_bye: Option<u32>,
 }
 
 /// A recently ended call, as `/status` reports it.
+impl SavedCall {
+    /// This call, over but for a BYE with `cseq`: what is kept of it names
+    /// the dialog and no session.
+    pub fn owing_bye(mut self, cseq: u32) -> Self {
+        self.owed_bye = Some(cseq);
+        self.local_cseq = cseq;
+        self.local_sdp.clear();
+        self.offered_sdp = None;
+        self.last_2xx = None;
+        self.reinvite_ack = None;
+        self.awaiting_ack = None;
+        self
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct SavedEnded {
     pub reason: String,

@@ -464,6 +464,20 @@ impl Flow {
         let _ = self.home.set((peer, server_name));
     }
 
+    /// Whether [`Self::set_home`] gave this flow its peer.
+    pub fn has_home(&self) -> bool {
+        self.home.get().is_some()
+    }
+
+    /// A new flow like this one (transport, TLS settings and keep-alive),
+    /// for one peer.
+    pub fn sibling(&self, peer: SocketAddr, server_name: String) -> Arc<Self> {
+        let flow = Self::new(self.transport, self.tls.clone());
+        flow.set_keepalive(self.keepalive());
+        flow.set_home(peer, server_name);
+        flow
+    }
+
     /// Connect to the peer given to [`Self::set_home`], if not connected.
     pub async fn connect_home(self: &Arc<Self>) -> io::Result<()> {
         match self.home.get() {
@@ -1003,5 +1017,21 @@ mod tests {
         let mut got = Vec::new();
         server.read_to_end(&mut got).await.unwrap();
         assert!(got.starts_with(b"SIP/2.0 200 OK"), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn a_write_the_peer_never_takes_fails_the_flow() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        let flow = Flow::new(Transport::Tcp, None);
+        flow.pin_keepalive(Duration::ZERO);
+        flow.ensure(peer, "").await.unwrap();
+        let (_never_read, _) = listener.accept().await.unwrap();
+        let mut failed = flow.failures();
+        flow.send(&vec![b'x'; 32 << 20], peer).unwrap();
+        tokio::time::timeout(Duration::from_secs(8), failed.changed())
+            .await
+            .expect("the write never timed out")
+            .unwrap();
     }
 }
