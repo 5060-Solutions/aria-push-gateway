@@ -426,7 +426,7 @@ impl Flow {
             peer,
             generation,
         ));
-        let writer = tokio::spawn(Self::write_loop(
+        tokio::spawn(Self::write_loop(
             Arc::downgrade(self),
             write,
             rx,
@@ -438,11 +438,8 @@ impl Flow {
             peer,
             local,
             tx,
-            tasks: vec![
-                reader.abort_handle(),
-                writer.abort_handle(),
-                pinger.abort_handle(),
-            ],
+            // Not the writer: it ends once what is queued has gone out.
+            tasks: vec![reader.abort_handle(), pinger.abort_handle()],
         });
         tracing::info!(transport = ?self.transport, %peer, %local, "SIP flow connected");
         Ok(())
@@ -569,17 +566,21 @@ impl Flow {
         generation: u64,
     ) {
         while let Some(buf) = rx.recv().await {
-            let r = async {
+            let r = tokio::time::timeout(CONNECT_TIMEOUT, async {
                 write.write_all(&buf).await?;
                 write.flush().await
-            };
-            if let Err(e) = r.await {
+            });
+            if let Err(e) = r
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+            {
                 if let Some(f) = flow.upgrade() {
                     f.fail(generation, &format!("write error: {e}"));
                 }
                 return;
             }
         }
+        let _ = tokio::time::timeout(CONNECT_TIMEOUT, write.shutdown()).await;
     }
 
     /// RFC 5626 §4.4.1 CRLF keep-alive: ping, and fail the flow when no
@@ -954,5 +955,26 @@ mod tests {
             server.await.unwrap(),
             Some(rustls::NamedGroup::X25519MLKEM768)
         );
+    }
+
+    /// A call's own flow is dropped right after the 200 to the PBX's BYE is
+    /// queued: that 200 must still go out.
+    #[tokio::test]
+    async fn what_is_queued_goes_out_when_the_flow_is_dropped() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        let flow = Flow::new(Transport::Tcp, None);
+        flow.ensure(peer, "").await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let socket = SipSocket::stream(flow);
+        socket
+            .send_to(b"SIP/2.0 200 OK\r\n\r\n", peer)
+            .await
+            .unwrap();
+        drop(socket);
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).await.unwrap();
+        assert!(got.starts_with(b"SIP/2.0 200 OK"), "{got:?}");
     }
 }
