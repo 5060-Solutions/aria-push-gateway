@@ -1,12 +1,17 @@
 use clap::Parser;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::signal::unix::{signal, SignalKind};
 use tracing_subscriber::EnvFilter;
 
 mod auth;
+mod call_store;
 mod config;
 mod db;
 mod handoff;
 mod push;
+#[cfg(test)]
+mod restore_tests;
 mod server;
 mod sip;
 
@@ -28,6 +33,9 @@ struct Cli {
     insecure_dev_secret: bool,
 }
 
+/// How long stopping waits for queued call state to be written.
+const SHUTDOWN_FLUSH: Duration = Duration::from_secs(3);
+
 /// Env var equivalent of `--insecure-dev-secret`.
 const INSECURE_DEV_SECRET_ENV: &str = "ARIA_GATEWAY_INSECURE_DEV_SECRET";
 
@@ -40,6 +48,11 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     sip::transport::install_default_crypto_provider();
+
+    // Installed first: as a container's PID 1 the process would otherwise
+    // ignore SIGTERM and be killed with call state still unwritten.
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
 
     let cli = Cli::parse();
     let config = config::GatewayConfig::load(&cli.config)?;
@@ -109,30 +122,18 @@ async fn main() -> anyhow::Result<()> {
     push_manager.spawn_credential_refresh();
 
     // Initialize call handoff manager
-    let handoff = Arc::new(handoff::HandoffManager::new());
+    let handoff =
+        Arc::new(handoff::HandoffManager::new().with_store(call_store::CallStore::new(db.clone())));
 
-    // Restore active device registrations from database
+    // Restore device registrations and the calls that were up
     let devices = db
         .list_active_devices()
         .await
         .map_err(|e| anyhow::anyhow!("refusing to start: cannot restore devices: {e}"))?;
     tracing::info!("Restoring {} device registrations", devices.len());
-    for device in devices {
-        // Register push token so incoming calls can send notifications
-        push_manager.register_device(device.clone()).await;
-
-        if let Err(e) = sip_proxy
-            .register_device(
-                device.id.clone(),
-                device.sip_config(),
-                push_manager.clone(),
-                handoff.clone(),
-            )
-            .await
-        {
-            tracing::warn!("Failed to restore registration for {}: {}", device.id, e);
-        }
-    }
+    sip_proxy
+        .restore(&db, devices, push_manager.clone(), handoff.clone())
+        .await;
 
     let token_issuer_key = config.auth.resolve_token_issuer_key();
     config
@@ -163,6 +164,18 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
     tracing::info!("Listening on {}", listen_addr);
 
-    axum::serve(listener, app).await?;
+    // No wait for calls or requests to finish: calls are picked up again by
+    // the next process.
+    tokio::select! {
+        served = async { axum::serve(listener, app).await } => served?,
+        _ = terminate.recv() => tracing::info!("SIGTERM — stopping"),
+        _ = interrupt.recv() => tracing::info!("SIGINT — stopping"),
+    }
+    if tokio::time::timeout(SHUTDOWN_FLUSH, handoff.flush())
+        .await
+        .is_err()
+    {
+        tracing::error!("Call state was not written before stopping");
+    }
     Ok(())
 }

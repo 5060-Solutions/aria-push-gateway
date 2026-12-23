@@ -120,6 +120,13 @@ pub fn cancel_reason(msg: &str) -> Option<&'static str> {
     }
 }
 
+/// The value of [`cancel_reason`] that `saved` names.
+pub fn known_cancel_reason(saved: &str) -> Option<&'static str> {
+    [CANCEL_ANSWERED_ELSEWHERE, CANCEL_ROUND_ENDED]
+        .into_iter()
+        .find(|known| *known == saved)
+}
+
 /// Split `s` at `sep`, except inside a quoted string (where `\` escapes the
 /// next character).
 fn split_unquoted(s: &str, sep: char) -> Vec<&str> {
@@ -278,7 +285,7 @@ pub fn register_contact(
 
 /// What the PBX's `X-Aria-Originate` header asks of a device: place a call
 /// to `to` (the PBX's call is `id`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Originate {
     /// The PBX's call id (a UUID, lowercase).
     pub id: String,

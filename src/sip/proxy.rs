@@ -20,6 +20,8 @@ use super::trust::{SourcePolicy, TrustedSources};
 use crate::handoff::{CallOwner, HandoffManager, InviteDisposition};
 use crate::push::{IncomingCallExtras, PushManager};
 
+mod restore;
+
 /// SIP account configuration received from mobile devices.
 #[derive(Debug, Clone)]
 pub struct SipAccountConfig {
@@ -63,6 +65,21 @@ impl SipAccountConfig {
     pub fn effective_registrar(&self) -> &str {
         self.registrar.as_deref().unwrap_or(&self.domain)
     }
+}
+
+/// What [`ProxyRegistration::for_call`] is made of.
+struct CallRegistration {
+    device_id: String,
+    config: SipAccountConfig,
+    /// The name a stream's certificate is checked against.
+    registrar_host: String,
+    socket: Arc<crate::sip::transport::SipSocket>,
+    server_addr: SocketAddr,
+    local_addr: SocketAddr,
+    peers: SourcePolicy,
+    call_id: String,
+    from_tag: String,
+    handoff: Arc<HandoffManager>,
 }
 
 /// State for a single device's proxy registration.
@@ -132,7 +149,7 @@ impl ProxyRegistration {
     }
 
     /// The name the certificate of `target` is checked against.
-    fn tls_name_for(&self, target: SocketAddr) -> String {
+    pub(crate) fn tls_name_for(&self, target: SocketAddr) -> String {
         let domain = self.registrar_host.as_str();
         let host = self
             .failover
@@ -159,6 +176,11 @@ impl ProxyRegistration {
         self.peers = sources;
     }
 
+    /// The user name of the account this registration belongs to.
+    pub(crate) fn sip_username(&self) -> &str {
+        &self.config.username
+    }
+
     /// The SIP domain of the account this registration belongs to.
     pub(crate) fn sip_domain(&self) -> &str {
         &self.config.domain
@@ -181,6 +203,52 @@ impl ProxyRegistration {
     #[cfg(test)]
     pub(crate) fn set_originate(&mut self, originate: bool) {
         self.config.originate = originate;
+    }
+
+    /// What carries one call's dialog on a socket of its own: it never
+    /// registers, refreshes or fails over.
+    fn for_call(call: CallRegistration) -> Self {
+        let CallRegistration {
+            device_id,
+            config,
+            registrar_host,
+            socket,
+            server_addr,
+            local_addr,
+            peers,
+            call_id,
+            from_tag,
+            handoff,
+        } = call;
+        let transport = socket.transport();
+        Self {
+            device_id,
+            config,
+            registrar_host,
+            socket,
+            server_addr,
+            peers,
+            local_addr,
+            call_id,
+            from_tag,
+            cseq: 0,
+            state: ProxyState::Registered,
+            auth_attempts: 0,
+            stale_retries: 0,
+            push_manager: Arc::new(PushManager::new_noop()),
+            handoff,
+            stop: tokio::sync::watch::channel(false).0,
+            unregistering: false,
+            refresh_after: REFRESH_AFTER,
+            failover: None,
+            resolver: None,
+            lookups: None,
+            allow_local_targets: false,
+            instance: message::instance_urn("outgoing"),
+            options_cseq: 0,
+            transport,
+            tls: None,
+        }
     }
 
     /// A registration bound to `socket`, for exercising call handling in tests.
@@ -586,6 +654,28 @@ impl SipProxyManager {
         push_manager: Arc<PushManager>,
         handoff: Arc<HandoffManager>,
     ) -> anyhow::Result<()> {
+        self.start_registration(
+            device_id,
+            config,
+            push_manager,
+            handoff,
+            &mut None,
+            &mut Vec::new(),
+        )
+        .await
+    }
+
+    /// [`Self::register_device`]; with `restoring`, takes over the device's
+    /// saved calls before serving its socket, which for UDP is theirs.
+    async fn start_registration(
+        &self,
+        device_id: String,
+        config: SipAccountConfig,
+        push_manager: Arc<PushManager>,
+        handoff: Arc<HandoffManager>,
+        restoring: &mut Option<restore::Restoring>,
+        installed: &mut Vec<restore::Installed>,
+    ) -> anyhow::Result<()> {
         tracing::info!(
             device = %device_id,
             user = %config.username,
@@ -630,7 +720,18 @@ impl SipProxyManager {
         let server_addr = machine.current();
         let transport = resolved.transport;
 
-        let socket = self.new_socket(transport).await?;
+        // A UDP registration takes the calls on the socket it takes back. A
+        // stream's connection is gone, but the PBX sends a call's requests to
+        // the registration's new one, so the calls go with it.
+        let takes_over = restoring.as_ref().is_some_and(|r| r.transport == transport);
+        let saved_socket = restoring
+            .as_ref()
+            .filter(|_| takes_over)
+            .and_then(|r| r.socket.clone());
+        let socket = match saved_socket {
+            Some(socket) => socket,
+            None => self.new_socket(transport).await?,
+        };
         let local_addr = match socket.flow() {
             // Known once the flow connects (on the first REGISTER).
             Some(_) => SocketAddr::from(([0, 0, 0, 0], 0)),
@@ -683,6 +784,13 @@ impl SipProxyManager {
             transport,
             tls: self.tls.clone(),
         }));
+
+        if takes_over {
+            if let Some(saved) = restoring.take() {
+                let handoff = reg.read().await.handoff.clone();
+                saved.install(&handoff, &reg, installed).await;
+            }
+        }
 
         // Store registration, retiring any previous one for this device
         // (heartbeat/re-registration): its binding is removed and its
@@ -1683,36 +1791,18 @@ impl SipProxyManager {
         sources: &SourcePolicy,
     ) -> String {
         let call_token = uuid::Uuid::new_v4().to_string();
-        let proxy_reg = Arc::new(RwLock::new(ProxyRegistration {
+        let proxy_reg = Arc::new(RwLock::new(ProxyRegistration::for_call(CallRegistration {
             device_id: format!("outgoing-{}", &call_token[..8]),
             config: account.clone(),
-            // Only used to reconnect a registration's flow, which a call's
-            // stand-in (no failover) never does.
             registrar_host: account.effective_registrar().to_string(),
             socket: socket.clone(),
             server_addr,
-            peers: sources.clone(),
             local_addr,
+            peers: sources.clone(),
             call_id: call_id.to_string(),
             from_tag: from_tag.to_string(),
-            cseq: 0,
-            state: ProxyState::Registered,
-            auth_attempts: 0,
-            stale_retries: 0,
-            push_manager: Arc::new(PushManager::new_noop()),
             handoff: handoff.clone(),
-            stop: tokio::sync::watch::channel(false).0,
-            unregistering: false,
-            refresh_after: REFRESH_AFTER,
-            failover: None,
-            resolver: None,
-            lookups: None,
-            allow_local_targets: false,
-            instance: message::instance_urn("outgoing"),
-            options_cseq: 0,
-            transport: socket.transport(),
-            tls: None,
-        }));
+        })));
         let ended = handoff
             .register_active_call(
                 call_token.clone(),
@@ -1732,6 +1822,7 @@ impl SipProxyManager {
                 ),
             )
             .await;
+        handoff.keep_invite_ack(call_id, ok, &ack).await;
         tracing::info!(call_id = %call_id, "Outgoing call connected");
         Self::spawn_outgoing_call_loop(
             socket.clone(),

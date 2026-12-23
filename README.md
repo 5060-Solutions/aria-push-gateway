@@ -15,7 +15,7 @@ graph TB
         PUSH[Push Notification Manager]
         HANDOFF[Call Handoff Manager]
         API[REST API<br/>Axum HTTP Server]
-        DB[(SQLite<br/>Device Registry)]
+        DB[(SQLite<br/>Devices and calls)]
     end
 
     subgraph "Mobile Devices"
@@ -382,6 +382,44 @@ and not empty:
 Apps should treat any non-empty value as a call coming back (`move` is the
 only value today; compare it without regard to case). Apps that do not know
 the field ignore it and ring the call as usual.
+
+## Calls over a restart
+
+Media goes directly between the app and the PBX, so a call outlives the
+gateway process. The gateway saves each answered call's SIP dialog in its
+database and picks it up again at startup, before the HTTP API listens, so a
+deploy or a crash does not end calls. Calls still ringing are not saved.
+Recently ended calls are saved too, so `/status` keeps reporting `ended` and
+its `reason` for two minutes. A database error is logged and never fails or
+delays a call.
+
+- **UDP:** the call's local port is bound again, and the device's registration
+  takes it back, so the Contact the PBX has stays good. The gateway must keep
+  its address as well (in Docker, use host networking). If the port or address
+  changed, the PBX may still send its requests to the old one; the gateway
+  then re-checks the call every 90 seconds.
+- **TCP and TLS:** the old connection is gone and the gateway opens a new one,
+  so requests from the app work. An incoming call goes on its device's
+  registration, where aria-cloud-pbx sends the PBX's requests (a BYE when the
+  other side hangs up) once the old connection has closed. A call placed from
+  the app has no registration for the PBX to follow, so those requests do not
+  arrive. The gateway re-checks every restored stream call every 90 seconds.
+- **The check:** an in-dialog re-INVITE with the unchanged session (the PBX
+  answers any OPTIONS with 200, known dialog or not). `481`, `408`, a `401`,
+  `403`, `404` or `407` (the PBX no longer knows the dialog) or no response at
+  all ends the call as `bye_from_remote`. Until then `/status` reports it as
+  it was. The next CSeq jumps ahead by 100, in case the last writes were lost.
+- A call the gateway was relaying media for cannot come back with its audio
+  and is ended (`no_media`). A call saved more than 24 hours ago, or whose
+  device is gone, is dropped.
+
+The database holds SIP passwords and, while a call is up, its session
+description with the SRTP keys. The gateway makes the file readable by its
+owner only, deletes a call's row when the call ends and overwrites deleted
+data. Treat backups of it as secrets.
+
+On `SIGTERM` or `SIGINT` the gateway writes what is queued and exits; it does
+not wait for calls.
 
 ## Deploying
 
