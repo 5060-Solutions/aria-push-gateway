@@ -37,6 +37,8 @@ pub struct SavedCall {
     pub dialog: Dialog,
     pub local_cseq: u32,
     pub local_sdp: String,
+    /// A description sent to the PBX that no answer has settled yet.
+    pub offered_sdp: Option<String>,
     pub contact: String,
     pub originate: Option<Originate>,
     pub originate_refer: Option<Originate>,

@@ -4,6 +4,7 @@
 //! file. Dropping the runtime ends every task and closes every socket with no
 //! chance to tidy up, as a killed process would.
 
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -20,8 +21,9 @@ use crate::handoff::{CallOwner, HandoffManager, RESTORE_CSEQ_JUMP};
 use crate::push::mock::MockFcm;
 use crate::push::PushManager;
 use crate::sip::message;
+use crate::sip::pbx_sim::TestCa;
 use crate::sip::proxy::{OriginateOptions, SipProxyManager};
-use crate::sip::transport::{frame, Frame};
+use crate::sip::transport::{frame, Frame, TlsClient};
 
 const DEVICE: &str = "dev-1";
 const USER: &str = "user-1";
@@ -171,6 +173,25 @@ fn device(pbx: SocketAddr, transport: &str) -> DeviceRecord {
     }
 }
 
+struct Options {
+    /// How long a check waits for its answer.
+    timeout: Duration,
+    /// The slow repeat of the check.
+    recheck: Duration,
+    /// The CA the gateway trusts for TLS.
+    ca: Option<String>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(2),
+            recheck: Duration::from_millis(200),
+            ca: None,
+        }
+    }
+}
+
 /// One running gateway.
 struct Gateway {
     runtime: tokio::runtime::Handle,
@@ -184,10 +205,14 @@ struct Gateway {
 impl Gateway {
     /// Start as `main` does: restore from the database at `url`.
     async fn start(url: String, fcm: &MockFcm) -> Self {
-        Self::start_with(url, fcm.manager(DEVICE).await).await
+        Self::start_with(url, fcm.manager(DEVICE).await, Options::default()).await
     }
 
-    async fn start_with(url: String, push: Arc<PushManager>) -> Self {
+    async fn start_opts(url: String, fcm: &MockFcm, options: Options) -> Self {
+        Self::start_with(url, fcm.manager(DEVICE).await, options).await
+    }
+
+    async fn start_with(url: String, push: Arc<PushManager>, options: Options) -> Self {
         let (up_tx, up_rx) = oneshot::channel();
         let (stop, stopped) = oneshot::channel::<()>();
         let thread = std::thread::spawn(move || {
@@ -201,9 +226,13 @@ impl Gateway {
                 let handoff = Arc::new(
                     HandoffManager::new()
                         .with_store(CallStore::new(db.clone()))
-                        .with_probe_timing(Duration::from_secs(2), Duration::from_millis(200)),
+                        .with_probe_timing(options.timeout, options.recheck),
                 );
-                let proxy = Arc::new(SipProxyManager::new());
+                let mut proxy = SipProxyManager::new();
+                if let Some(ca) = options.ca {
+                    proxy = proxy.with_tls(TlsClient::trusting_only(ca.as_bytes()).unwrap());
+                }
+                let proxy = Arc::new(proxy);
                 let devices = db.list_active_devices().await.unwrap();
                 proxy.restore(&db, devices, push, handoff.clone()).await;
                 let _ = up_tx.send((tokio::runtime::Handle::current(), handoff, proxy, db));
@@ -227,13 +256,17 @@ impl Gateway {
     }
 
     /// Write out queued call state, then stop dead.
-    async fn kill(mut self) {
+    async fn kill(self) {
         let handoff = self.handoff.clone();
-        self.run(async move {
-            handoff.flush().await;
-            handoff.abandon_for_test().await;
-        })
-        .await;
+        self.run(async move { handoff.flush().await }).await;
+        self.crash().await;
+    }
+
+    /// Stop dead, keeping only what is already written.
+    async fn crash(mut self) {
+        let handoff = self.handoff.clone();
+        self.run(async move { handoff.abandon_for_test().await })
+            .await;
         self.stop.take();
         let thread = self.thread.take().unwrap();
         tokio::task::spawn_blocking(move || thread.join().unwrap())
@@ -419,17 +452,24 @@ async fn outgoing(pbx: &mut Pbx, gateway: &Gateway) -> Call {
     }
 }
 
-/// The check the restarted gateway makes, answered with `status`.
-async fn answer_check(pbx: &mut Pbx, call: &mut Call, status: u16) {
-    let (check, from) = pbx.next("INVITE ").await;
+/// The answer to an OPTIONS in a dialog: `status`, with `X-Aria-Dialog` when
+/// `dialog` names one.
+fn verdict(check: &str, status: u16, dialog: Option<&str>) -> String {
+    let extra = dialog.map_or(String::new(), |d| format!("X-Aria-Dialog: {d}\r\n"));
+    message::build_response(check, status, "Answer", Some("pbxtag"), false, &extra, None).unwrap()
+}
+
+/// The check the restarted gateway makes, answered with `status` and
+/// `dialog`.
+async fn answer_check(pbx: &mut Pbx, call: &mut Call, status: u16, dialog: Option<&str>) -> String {
+    let (check, from) = pbx.next("OPTIONS ").await;
     assert_eq!(header(&check, "Call-ID"), call.call_id);
     assert_eq!(from, call.gateway, "the same local address and port");
     assert!(cseq(&check) > call.cseq + RESTORE_CSEQ_JUMP);
     assert!(header(&check, "Contact").contains(&call.gateway.to_string()));
-    assert!(check.ends_with(APP_SDP), "the session is unchanged");
     call.cseq = cseq(&check);
-    pbx.answer(&check, from, status).await;
-    pbx.next("ACK ").await;
+    pbx.send(from, &verdict(&check, status, dialog)).await;
+    check
 }
 
 /// Restart and have the PBX confirm the call.
@@ -442,7 +482,7 @@ async fn restart(
 ) -> Gateway {
     gateway.kill().await;
     let gateway = Gateway::start(db.url(), fcm).await;
-    answer_check(pbx, call, 200).await;
+    answer_check(pbx, call, 200, Some("known")).await;
     gateway
 }
 
@@ -581,49 +621,130 @@ async fn a_restored_call_can_be_transferred() {
     gateway.kill().await;
 }
 
+/// Panic if anything but another check arrives within `window`.
+async fn only_checks(pbx: &mut Pbx, window: Duration) {
+    let until = tokio::time::Instant::now() + window;
+    while let Ok(Some((msg, _))) = tokio::time::timeout_at(until, pbx.seen.recv()).await {
+        assert!(msg.starts_with("OPTIONS "), "sent {msg}");
+    }
+}
+
 #[tokio::test]
 async fn a_call_the_pbx_no_longer_has_is_reported_ended() {
-    // 481, and the challenge a PBX gives an INVITE for a dialog it does not
-    // know.
-    for status in [481, 408, 401] {
+    for (status, dialog) in [(200, Some("unknown")), (481, None)] {
         let (db, mut pbx, mut fcm, gateway) = setup().await;
         let mut call = incoming(&mut pbx, &mut fcm, &gateway).await;
         gateway.kill().await;
         let gateway = Gateway::start(db.url(), &fcm).await;
-        answer_check(&mut pbx, &mut call, status).await;
+        answer_check(&mut pbx, &mut call, status, dialog).await;
 
         let ended = gateway.wait_status(&call.token, "ended").await;
         assert_eq!(ended["reason"], "bye_from_remote", "{status}");
         assert_owner(&gateway, &call, CallOwner::Device(DEVICE.into())).await;
+        // No BYE: the PBX has nothing to end.
+        let until = tokio::time::Instant::now() + Duration::from_millis(500);
+        while let Ok(Some((msg, _))) = tokio::time::timeout_at(until, pbx.seen.recv()).await {
+            assert!(!msg.starts_with("BYE "), "{msg}");
+        }
         gateway.kill().await;
         assert!(db.open().await.list_calls().await.unwrap().is_empty());
     }
 }
 
 #[tokio::test]
-async fn a_check_nobody_answers_ends_the_call() {
+async fn an_answer_that_does_not_say_unknown_keeps_the_call() {
+    for (status, dialog) in [
+        (100, None),
+        (200, None),
+        (200, Some("known")),
+        (401, None),
+        (403, None),
+        (404, None),
+        (408, None),
+        (500, None),
+    ] {
+        let (db, mut pbx, fcm, gateway) = setup().await;
+        let mut call = outgoing(&mut pbx, &gateway).await;
+        gateway.kill().await;
+        let gateway = Gateway::start(db.url(), &fcm).await;
+        answer_check(&mut pbx, &mut call, status, dialog).await;
+        only_checks(&mut pbx, Duration::from_millis(700)).await;
+        assert_eq!(
+            gateway.status(&call.token).await["status"],
+            "active",
+            "{status}"
+        );
+        gateway.kill().await;
+    }
+}
+
+#[tokio::test]
+async fn a_check_nobody_answers_keeps_the_call_and_is_repeated() {
     let (db, mut pbx, fcm, gateway) = setup().await;
     let call = outgoing(&mut pbx, &gateway).await;
     gateway.kill().await;
     let gateway = Gateway::start(db.url(), &fcm).await;
-    pbx.next("INVITE ").await;
-    // Until the check is over the call is as it was.
+    let (first, _) = pbx.next("OPTIONS ").await;
+    // Past the 2 s the check waits: no BYE, and it is asked again.
+    loop {
+        let (msg, _) = tokio::time::timeout(Duration::from_secs(5), pbx.seen.recv())
+            .await
+            .expect("not asked again")
+            .unwrap();
+        assert!(msg.starts_with("OPTIONS "), "sent {msg}");
+        if cseq(&msg) != cseq(&first) {
+            break;
+        }
+    }
     assert_eq!(gateway.status(&call.token).await["status"], "active");
-    pbx.next("BYE ").await;
-    gateway.wait_status(&call.token, "ended").await;
     gateway.kill().await;
 }
 
 #[tokio::test]
-async fn a_check_the_far_end_is_slow_to_answer_keeps_the_call() {
+async fn an_unanswered_check_does_not_delay_the_app() {
     let (db, mut pbx, fcm, gateway) = setup().await;
-    let call = outgoing(&mut pbx, &gateway).await;
+    let mut call = outgoing(&mut pbx, &gateway).await;
     gateway.kill().await;
+    let slow = Options {
+        timeout: Duration::from_secs(30),
+        ..Options::default()
+    };
+    let gateway = Gateway::start_opts(db.url(), &fcm, slow).await;
+    let (check, _) = pbx.next("OPTIONS ").await;
+    call.cseq = cseq(&check);
+    let began = std::time::Instant::now();
+    app_media_update(&mut pbx, &gateway, &mut call).await;
+    assert!(began.elapsed() < Duration::from_secs(2));
+    gateway.kill().await;
+}
+
+/// The description to restore is the one last offered: the PBX may have
+/// accepted it, and the phone has moved to it.
+#[tokio::test]
+async fn a_crash_during_a_media_update_restores_the_offered_session() {
+    let (db, mut pbx, mut fcm, gateway) = setup().await;
+    let mut call = incoming(&mut pbx, &mut fcm, &gateway).await;
+    let (handoff, token) = (gateway.handoff.clone(), call.token.clone());
+    let sdp = APP_SDP.replace("m=audio 4000", "m=audio 4002");
+    gateway
+        .runtime
+        .spawn(async move { handoff.update_media(&token, &sdp).await });
+    let (invite, _) = pbx.next("INVITE ").await;
+    call.cseq = cseq(&invite);
+    gateway.crash().await;
+
     let gateway = Gateway::start(db.url(), &fcm).await;
-    let (check, from) = pbx.next("INVITE ").await;
-    pbx.answer(&check, from, 100).await;
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    assert_eq!(gateway.status(&call.token).await["status"], "active");
+    answer_check(&mut pbx, &mut call, 200, Some("known")).await;
+    let refresh = call.request(
+        &pbx,
+        "INVITE",
+        901,
+        "Content-Type: application/sdp\r\n",
+        PBX_SDP,
+    );
+    pbx.send(call.gateway, &refresh).await;
+    let (ok, _) = pbx.next("SIP/2.0 200").await;
+    assert!(ok.contains("m=audio 4002"), "{ok}");
     gateway.kill().await;
 }
 
@@ -631,6 +752,7 @@ async fn a_check_the_far_end_is_slow_to_answer_keeps_the_call() {
 async fn an_ended_call_keeps_its_reason_over_a_restart() {
     let (db, mut pbx, mut fcm, gateway) = setup().await;
     let call = incoming(&mut pbx, &mut fcm, &gateway).await;
+    let up = outgoing(&mut pbx, &gateway).await;
     pbx_bye(&mut pbx, &gateway, &call, "X-Aria-Ended: moved\r\n").await;
     gateway.kill().await;
 
@@ -639,6 +761,7 @@ async fn an_ended_call_keeps_its_reason_over_a_restart() {
     assert_eq!(ended["status"], "ended");
     assert_eq!(ended["reason"], "moved");
     assert_owner(&gateway, &call, CallOwner::Device(DEVICE.into())).await;
+    assert_eq!(gateway.status(&up.token).await["status"], "active");
     gateway.kill().await;
 }
 
@@ -658,7 +781,7 @@ async fn the_cseq_stays_ahead_when_the_last_writes_were_lost() {
     }
 
     let gateway = Gateway::start(db.url(), &fcm).await;
-    let (check, _) = pbx.next("INVITE ").await;
+    let (check, _) = pbx.next("OPTIONS ").await;
     assert!(cseq(&check) > call.cseq);
     gateway.kill().await;
 }
@@ -673,13 +796,13 @@ async fn a_call_whose_port_is_taken_is_given_a_new_contact() {
         .unwrap();
 
     let gateway = Gateway::start(db.url(), &fcm).await;
-    let (check, from) = pbx.next("INVITE ").await;
+    let (check, from) = pbx.next("OPTIONS ").await;
     assert_ne!(from.port(), call.gateway.port());
     assert!(header(&check, "Contact").contains(&from.to_string()));
-    pbx.answer(&check, from, 200).await;
-    // The PBX's requests may still go to the old port, so it is asked again.
+    pbx.send(from, &verdict(&check, 200, Some("known"))).await;
+    // It is asked again, from the new address.
     let (again, from) = loop {
-        let (next, from) = pbx.next("INVITE ").await;
+        let (next, from) = pbx.next("OPTIONS ").await;
         if cseq(&next) != cseq(&check) {
             break (next, from);
         }
@@ -689,10 +812,11 @@ async fn a_call_whose_port_is_taken_is_given_a_new_contact() {
     gateway.kill().await;
 }
 
-/// Rewrite the one saved call with `change`.
-async fn edit_saved(db: &DbFile, change: impl FnOnce(&mut SavedCall)) {
+/// Rewrite a saved call with `change`.
+async fn edit_saved(db: &DbFile, call_id: &str, change: impl FnOnce(&mut SavedCall)) {
     let database = db.open().await;
-    let (call_id, data) = database.list_calls().await.unwrap().remove(0);
+    let calls = database.list_calls().await.unwrap();
+    let (call_id, data) = calls.into_iter().find(|(id, _)| id == call_id).unwrap();
     let mut saved: SavedCall = serde_json::from_str(&data).unwrap();
     change(&mut saved);
     database
@@ -706,7 +830,7 @@ async fn a_relayed_call_is_ended_not_restored() {
     let (db, mut pbx, fcm, gateway) = setup().await;
     let call = outgoing(&mut pbx, &gateway).await;
     gateway.kill().await;
-    edit_saved(&db, |saved| saved.relayed = true).await;
+    edit_saved(&db, &call.call_id, |saved| saved.relayed = true).await;
 
     let gateway = Gateway::start(db.url(), &fcm).await;
     let (bye, from) = pbx.next("BYE ").await;
@@ -727,68 +851,136 @@ async fn stale_calls_are_dropped() {
     for change in changes {
         let (db, mut pbx, fcm, gateway) = setup().await;
         let call = outgoing(&mut pbx, &gateway).await;
+        let fresh = outgoing(&mut pbx, &gateway).await;
         gateway.kill().await;
-        edit_saved(&db, change).await;
+        edit_saved(&db, &call.call_id, change).await;
 
         let gateway = Gateway::start(db.url(), &fcm).await;
         assert_eq!(gateway.status(&call.token).await["status"], "unknown");
-        assert!(gateway.db.list_calls().await.unwrap().is_empty());
+        assert_eq!(gateway.status(&fresh.token).await["status"], "active");
+        assert_eq!(gateway.db.list_calls().await.unwrap().len(), 1);
         gateway.kill().await;
     }
 }
 
 #[tokio::test]
-async fn a_database_that_fails_does_not_fail_the_call() {
-    let (_db, mut pbx, mut fcm, gateway) = setup().await;
+async fn a_database_that_fails_does_not_fail_a_restored_call() {
+    let (db, mut pbx, mut fcm, gateway) = setup().await;
+    let mut call = incoming(&mut pbx, &mut fcm, &gateway).await;
+    let gateway = restart(&db, &fcm, gateway, &mut pbx, &mut call).await;
     let database = gateway.db.clone();
     gateway
         .run(async move { database.break_for_test().await })
         .await;
 
-    let call = incoming(&mut pbx, &mut fcm, &gateway).await;
-    assert_eq!(gateway.status(&call.token).await["status"], "active");
-    gateway.hangup(&call.token).await;
-    let (bye, from) = pbx.next("BYE ").await;
-    pbx.answer(&bye, from, 200).await;
+    app_media_update(&mut pbx, &gateway, &mut call).await;
+    app_hangup(&mut pbx, &gateway, &call).await;
     let handoff = gateway.handoff.clone();
     gateway.run(async move { handoff.flush().await }).await;
     gateway.kill().await;
 }
 
 #[tokio::test]
-async fn the_database_file_is_readable_by_its_owner_only() {
+async fn the_database_file_stays_private_over_a_restart() {
     use std::os::unix::fs::PermissionsExt;
-    let db = DbFile::new();
-    db.open().await;
+    let (db, mut pbx, fcm, gateway) = setup().await;
+    let mut call = outgoing(&mut pbx, &gateway).await;
+    std::fs::set_permissions(&db.0, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let gateway = restart(&db, &fcm, gateway, &mut pbx, &mut call).await;
     let mode = std::fs::metadata(&db.0).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(gateway.status(&call.token).await["status"], "active");
+    gateway.kill().await;
 }
 
-/// A TCP PBX: answers REGISTER and hands other requests to the test, with
-/// the way back on their connection.
-async fn tcp_pbx() -> (
-    SocketAddr,
-    mpsc::UnboundedReceiver<(String, mpsc::UnboundedSender<String>)>,
-) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (seen_tx, seen) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            let seen_tx = seen_tx.clone();
-            tokio::spawn(async move {
-                let (mut read, mut write) = stream.into_split();
-                let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-                tokio::spawn(async move {
-                    while let Some(msg) = rx.recv().await {
+/// What one connection of a [`Node`] does.
+enum Event {
+    Open(usize, mpsc::UnboundedSender<String>, SocketAddr),
+    Message(usize, String),
+    Closed(usize),
+}
+
+/// A request or response the gateway sent a [`Node`].
+struct Sent {
+    text: String,
+    conn: usize,
+    from: SocketAddr,
+}
+
+/// One PBX node on a stream transport. It keeps a connection per dialog leg
+/// and answers on it, moving a leg to another connection only once that one
+/// has closed.
+struct Node {
+    addr: SocketAddr,
+    events: mpsc::UnboundedReceiver<Event>,
+    conns: HashMap<usize, (mpsc::UnboundedSender<String>, SocketAddr)>,
+    closed: HashSet<usize>,
+    legs: HashMap<String, usize>,
+    registration: Option<usize>,
+    transport: &'static str,
+}
+
+trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Io for T {}
+
+impl Node {
+    async fn start(tls: Option<tokio_rustls::TlsAcceptor>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (events_tx, events) = mpsc::unbounded_channel();
+        let transport = if tls.is_some() { "tls" } else { "tcp" };
+        tokio::spawn(async move {
+            let mut id = 0;
+            while let Ok((stream, from)) = listener.accept().await {
+                id += 1;
+                let (events, tls) = (events_tx.clone(), tls.clone());
+                tokio::spawn(Self::serve(id, stream, from, tls, events));
+            }
+        });
+        Self {
+            addr,
+            events,
+            conns: HashMap::new(),
+            closed: HashSet::new(),
+            legs: HashMap::new(),
+            registration: None,
+            transport,
+        }
+    }
+
+    async fn serve(
+        id: usize,
+        stream: tokio::net::TcpStream,
+        from: SocketAddr,
+        tls: Option<tokio_rustls::TlsAcceptor>,
+        events: mpsc::UnboundedSender<Event>,
+    ) {
+        let io: Box<dyn Io> = match tls {
+            Some(acceptor) => match acceptor.accept(stream).await {
+                Ok(stream) => Box::new(stream),
+                Err(_) => return,
+            },
+            None => Box::new(stream),
+        };
+        let (mut read, mut write) = tokio::io::split(io);
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let _ = events.send(Event::Open(id, tx, from));
+        let mut buf = Vec::new();
+        let mut chunk = vec![0u8; 8192];
+        loop {
+            tokio::select! {
+                out = rx.recv() => match out {
+                    // An empty message closes the connection.
+                    Some(msg) if !msg.is_empty() => {
                         if write.write_all(msg.as_bytes()).await.is_err() {
-                            return;
+                            break;
                         }
+                        let _ = write.flush().await;
                     }
-                });
-                let mut buf = Vec::new();
-                let mut chunk = vec![0u8; 8192];
-                while let Ok(n @ 1..) = read.read(&mut chunk).await {
+                    _ => break,
+                },
+                n = read.read(&mut chunk) => {
+                    let Ok(n @ 1..) = n else { break };
                     buf.extend_from_slice(&chunk[..n]);
                     while buf.starts_with(b"\r\n") {
                         buf.drain(..2);
@@ -796,116 +988,188 @@ async fn tcp_pbx() -> (
                     for f in frame(&mut buf).unwrap() {
                         let Frame::Message(m) = f else { continue };
                         let text = String::from_utf8_lossy(&m).to_string();
-                        if text.starts_with("REGISTER ") {
-                            let _ = tx.send(register_ok(&text));
-                        }
-                        let _ = seen_tx.send((text, tx.clone()));
+                        let _ = events.send(Event::Message(id, text));
                     }
                 }
-            });
+            }
         }
-    });
-    (addr, seen)
-}
+        let _ = events.send(Event::Closed(id));
+    }
 
-#[tokio::test]
-async fn a_tcp_call_is_restored_on_a_new_connection() {
-    crate::sip::transport::install_default_crypto_provider();
-    let db = DbFile::new();
-    let (pbx, mut seen) = tcp_pbx().await;
-    let database = db.open().await;
-    database.upsert_device(&device(pbx, "tcp")).await.unwrap();
-    let fcm = MockFcm::start().await;
-    let gateway = Gateway::start(db.url(), &fcm).await;
-
-    let account = device(pbx, "tcp").sip_config();
-    let (proxy, handoff) = (gateway.proxy.clone(), gateway.handoff.clone());
-    let placing = gateway.runtime.spawn(async move {
-        proxy
-            .originate_call(
-                &format!("sip:2000@{pbx}"),
-                APP_SDP,
-                &account,
-                USER,
-                OriginateOptions::default(),
-                handoff,
-            )
+    /// The next message starting with `what`, skipping others.
+    async fn next(&mut self, what: &str) -> Sent {
+        tokio::time::timeout(Duration::from_secs(5), self.receive(what))
             .await
-            .unwrap()
-    });
-    let answer = |request: &str| {
+            .unwrap_or_else(|_| panic!("nothing like {what:?} arrived"))
+    }
+
+    async fn receive(&mut self, what: &str) -> Sent {
+        loop {
+            match self.events.recv().await.unwrap() {
+                Event::Open(id, tx, from) => {
+                    self.conns.insert(id, (tx, from));
+                }
+                Event::Closed(id) => {
+                    self.closed.insert(id);
+                }
+                Event::Message(conn, text) => {
+                    assert!(!text.contains("0.0.0.0"), "no address in {text}");
+                    if text.starts_with("REGISTER ") {
+                        self.registration = Some(conn);
+                        let _ = self.conns[&conn].0.send(register_ok(&text));
+                    } else {
+                        let leg = self.legs.entry(header(&text, "Call-ID")).or_insert(conn);
+                        if self.closed.contains(leg) {
+                            *leg = conn;
+                        }
+                    }
+                    if text.starts_with(what) {
+                        let from = self.conns[&conn].1;
+                        return Sent { text, conn, from };
+                    }
+                }
+            }
+        }
+    }
+
+    fn write(&self, conn: usize, msg: String) {
+        assert!(!self.closed.contains(&conn), "the connection has closed");
+        self.conns[&conn].0.send(msg).unwrap();
+    }
+
+    /// Send on the connection the node knows for the dialog.
+    fn send_leg(&self, call_id: &str, msg: String) {
+        self.write(self.legs[call_id], msg);
+    }
+
+    /// Answer `request` as the PBX routes it.
+    fn reply(&self, request: &Sent, response: String) {
+        self.send_leg(&header(&request.text, "Call-ID"), response);
+    }
+
+    fn close(&self, conn: usize) {
+        let _ = self.conns[&conn].0.send(String::new());
+    }
+
+    fn contact(&self) -> String {
+        format!("<sip:2000@{};transport={}>", self.addr, self.transport)
+    }
+
+    fn ok(&self, request: &str) -> String {
         message::build_response(
             request,
             200,
             "OK",
             Some("pbxtag"),
             false,
-            &format!("Contact: <sip:pbx@{pbx};transport=tcp>\r\n"),
+            &format!("Contact: {}\r\n", self.contact()),
             Some(("application/sdp", PBX_SDP)),
         )
         .unwrap()
-    };
-    let (invite, back) = next_tcp(&mut seen, "INVITE ").await;
-    back.send(answer(&invite)).unwrap();
-    let (token, _) = placing.await.unwrap();
-    gateway.kill().await;
+    }
 
-    let gateway = Gateway::start(db.url(), &fcm).await;
-    let (check, back) = next_tcp(&mut seen, "INVITE ").await;
-    assert_eq!(header(&check, "Call-ID"), header(&invite, "Call-ID"));
-    back.send(answer(&check)).unwrap();
-    assert_eq!(gateway.status(&token).await["status"], "active");
+    fn invite(&self, call_id: &str) -> String {
+        format!(
+            "INVITE sip:1001@127.0.0.1 SIP/2.0\r\n\
+             Via: SIP/2.0/{via} {addr};branch={branch}\r\n\
+             From: <sip:2000@127.0.0.1>;tag=pbxtag\r\n\
+             To: <sip:1001@127.0.0.1>\r\n\
+             Call-ID: {call_id}\r\n\
+             CSeq: 1 INVITE\r\n\
+             Contact: {contact}\r\n\
+             Content-Type: application/sdp\r\n\
+             Content-Length: {len}\r\n\r\n{PBX_SDP}",
+            via = self.transport.to_uppercase(),
+            addr = self.addr,
+            branch = message::generate_branch(),
+            contact = self.contact(),
+            len = PBX_SDP.len(),
+        )
+    }
 
-    gateway.hangup(&token).await;
-    next_tcp(&mut seen, "BYE ").await;
-    gateway.kill().await;
-}
+    /// A BYE from the PBX in `call`.
+    fn bye(&self, call: &Leg) -> String {
+        format!(
+            "BYE sip:aria-gateway@127.0.0.1 SIP/2.0\r\n\
+             Via: SIP/2.0/{via} {addr};branch={branch}\r\n\
+             From: {from}\r\n\
+             To: {to}\r\n\
+             Call-ID: {call_id}\r\n\
+             CSeq: 900 BYE\r\n\
+             Content-Length: 0\r\n\r\n",
+            via = self.transport.to_uppercase(),
+            addr = self.addr,
+            branch = message::generate_branch(),
+            from = call.pbx_end,
+            to = call.gateway_end,
+            call_id = call.call_id,
+        )
+    }
 
-type TcpSeen = mpsc::UnboundedReceiver<(String, mpsc::UnboundedSender<String>)>;
-
-/// The next message starting with `what`, skipping others.
-async fn next_tcp(seen: &mut TcpSeen, what: &str) -> (String, mpsc::UnboundedSender<String>) {
-    loop {
-        let (msg, back) = tokio::time::timeout(Duration::from_secs(5), seen.recv())
-            .await
-            .unwrap_or_else(|_| panic!("nothing like {what:?} arrived"))
-            .unwrap();
-        if msg.starts_with(what) {
-            return (msg, back);
-        }
+    /// Answer the check of `call`, which must name the connection it came on.
+    async fn answer_check(&mut self, call: &Leg, dialog: &str) -> Sent {
+        let check = loop {
+            let sent = self.next("OPTIONS ").await;
+            if header(&sent.text, "Call-ID") == call.call_id {
+                break sent;
+            }
+        };
+        assert!(
+            header(&check.text, "Contact").contains(&check.from.to_string()),
+            "{}",
+            check.text
+        );
+        self.reply(&check, verdict(&check.text, 200, Some(dialog)));
+        check
     }
 }
 
-/// The PBX sends a stream call's requests to the connection the device is
-/// registered on now, once the call's own has closed.
-#[tokio::test]
-async fn a_restored_tcp_call_takes_a_bye_on_the_registration_connection() {
-    crate::sip::transport::install_default_crypto_provider();
-    let db = DbFile::new();
-    let (pbx, mut seen) = tcp_pbx().await;
-    let database = db.open().await;
-    database.upsert_device(&device(pbx, "tcp")).await.unwrap();
-    let mut fcm = MockFcm::start().await;
-    let gateway = Gateway::start(db.url(), &fcm).await;
+/// A call on a [`Node`], with the two ends of its dialog as `From` and `To`
+/// of the PBX's requests.
+struct Leg {
+    token: String,
+    call_id: String,
+    pbx_end: String,
+    gateway_end: String,
+}
 
-    let (register, back) = next_tcp(&mut seen, "REGISTER ").await;
-    let contact = header(&register, "Contact");
-    let call_id = "tcp-incoming";
-    let pbx_end = "<sip:2000@127.0.0.1>;tag=pbxtag";
-    back.send(format!(
-        "INVITE sip:1001@127.0.0.1 SIP/2.0\r\n\
-         Via: SIP/2.0/TCP {pbx};branch={branch}\r\n\
-         From: {pbx_end}\r\n\
-         To: <sip:1001@127.0.0.1>\r\n\
-         Call-ID: {call_id}\r\n\
-         CSeq: 1 INVITE\r\n\
-         Contact: <sip:2000@{pbx};transport=tcp>\r\n\
-         Content-Type: application/sdp\r\n\
-         Content-Length: {len}\r\n\r\n{PBX_SDP}",
-        branch = message::generate_branch(),
-        len = PBX_SDP.len(),
-    ))
-    .unwrap();
+/// TLS nodes under one CA.
+async fn tls_nodes<const N: usize>() -> ([Node; N], String) {
+    crate::sip::transport::install_default_crypto_provider();
+    let ca = TestCa::new("restore");
+    let acceptor = ca.acceptor(&["127.0.0.1"]);
+    let mut nodes = Vec::new();
+    for _ in 0..N {
+        nodes.push(Node::start(Some(acceptor.clone())).await);
+    }
+    let Ok(nodes) = <[Node; N]>::try_from(nodes) else {
+        unreachable!()
+    };
+    (nodes, ca.pem())
+}
+
+fn trusting(ca: &str) -> Options {
+    Options {
+        ca: Some(ca.to_string()),
+        // Long, so what is asked again is not the timer's doing.
+        recheck: Duration::from_secs(60),
+        ..Options::default()
+    }
+}
+
+/// An incoming call over the device's registration with `node`.
+async fn stream_incoming(
+    node: &mut Node,
+    fcm: &mut MockFcm,
+    gateway: &Gateway,
+    call_id: &str,
+) -> Leg {
+    if node.registration.is_none() {
+        node.next("REGISTER ").await;
+    }
+    let registration = node.registration.unwrap();
+    node.legs.insert(call_id.into(), registration);
+    node.write(registration, node.invite(call_id));
     let (token, _) = tokio::time::timeout(Duration::from_secs(5), fcm.delivered.recv())
         .await
         .expect("no push")
@@ -919,42 +1183,257 @@ async fn a_restored_tcp_call_takes_a_bye_on_the_registration_connection() {
                 .unwrap()
         })
         .await;
-    let (ok, _) = next_tcp(&mut seen, "SIP/2.0 200").await;
-    gateway.kill().await;
-    while seen.try_recv().is_ok() {}
+    let ok = node.next("SIP/2.0 200").await;
+    Leg {
+        token,
+        call_id: call_id.into(),
+        pbx_end: "<sip:2000@127.0.0.1>;tag=pbxtag".into(),
+        gateway_end: header(&ok.text, "To"),
+    }
+}
 
-    let gateway = Gateway::start(db.url(), &fcm).await;
-    let (register, registration) = next_tcp(&mut seen, "REGISTER ").await;
-    assert_ne!(header(&register, "Contact"), contact, "a new connection");
-    let (check, back) = next_tcp(&mut seen, "INVITE ").await;
-    back.send(
-        message::build_response(
-            &check,
-            200,
-            "OK",
-            Some("pbxtag"),
-            false,
-            &format!("Contact: <sip:2000@{pbx};transport=tcp>\r\n"),
-            Some(("application/sdp", PBX_SDP)),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    next_tcp(&mut seen, "ACK ").await;
-    registration
-        .send(format!(
-            "BYE sip:aria-gateway@127.0.0.1 SIP/2.0\r\n\
-             Via: SIP/2.0/TCP {pbx};branch={branch}\r\n\
-             From: {pbx_end}\r\n\
-             To: {to}\r\n\
-             Call-ID: {call_id}\r\n\
-             CSeq: 900 BYE\r\n\
-             Content-Length: 0\r\n\r\n",
-            branch = message::generate_branch(),
-            to = header(&ok, "To"),
-        ))
+/// A call the app places through `node`.
+async fn stream_outgoing(node: &mut Node, gateway: &Gateway) -> Leg {
+    let account = device(node.addr, node.transport).sip_config();
+    let (proxy, handoff) = (gateway.proxy.clone(), gateway.handoff.clone());
+    let target = format!("sip:2000@{}", node.addr);
+    let placing = gateway.runtime.spawn(async move {
+        proxy
+            .originate_call(
+                &target,
+                APP_SDP,
+                &account,
+                USER,
+                OriginateOptions::default(),
+                handoff,
+            )
+            .await
+            .unwrap()
+    });
+    let invite = node.next("INVITE ").await;
+    node.reply(&invite, node.ok(&invite.text));
+    node.next("ACK ").await;
+    let (token, _) = placing.await.unwrap();
+    Leg {
+        token,
+        call_id: header(&invite.text, "Call-ID"),
+        pbx_end: format!("{};tag=pbxtag", header(&invite.text, "To")),
+        gateway_end: header(&invite.text, "From"),
+    }
+}
+
+/// Hold the call (a media update) and see the PBX's answer come back.
+async fn stream_update(node: &mut Node, gateway: &Gateway, call: &Leg) {
+    let (handoff, token) = (gateway.handoff.clone(), call.token.clone());
+    let sdp = APP_SDP.replace("t=0 0", "t=0 0\r\na=sendonly");
+    let updating = gateway
+        .runtime
+        .spawn(async move { handoff.update_media(&token, &sdp).await });
+    let invite = node.next("INVITE ").await;
+    assert_eq!(header(&invite.text, "Call-ID"), call.call_id);
+    node.reply(&invite, node.ok(&invite.text));
+    node.next("ACK ").await;
+    assert_eq!(updating.await.unwrap().unwrap(), PBX_SDP);
+}
+
+async fn stream_hangup(node: &mut Node, gateway: &Gateway, call: &Leg) {
+    gateway.hangup(&call.token).await;
+    let bye = node.next("BYE ").await;
+    assert_eq!(header(&bye.text, "Call-ID"), call.call_id);
+    node.reply(&bye, verdict(&bye.text, 200, None));
+}
+
+/// The PBX's BYE, on `conn`, ends the call.
+async fn stream_bye(node: &mut Node, gateway: &Gateway, call: &Leg, conn: usize) {
+    node.write(conn, node.bye(call));
+    node.next("SIP/2.0 200").await;
+    gateway.wait_status(&call.token, "ended").await;
+}
+
+async fn stream_db(node: &Node) -> DbFile {
+    let db = DbFile::new();
+    db.open()
+        .await
+        .upsert_device(&device(node.addr, node.transport))
+        .await
         .unwrap();
-    next_tcp(&mut seen, "SIP/2.0 200").await;
-    gateway.wait_status(&token, "ended").await;
+    db
+}
+
+#[tokio::test]
+async fn a_placed_tls_call_takes_a_hold_and_the_pbx_bye_after_a_restart() {
+    let ([mut node], ca) = tls_nodes().await;
+    let db = stream_db(&node).await;
+    let fcm = MockFcm::start().await;
+    let gateway = Gateway::start_opts(db.url(), &fcm, trusting(&ca)).await;
+    let call = stream_outgoing(&mut node, &gateway).await;
+    gateway.kill().await;
+
+    let gateway = Gateway::start_opts(db.url(), &fcm, trusting(&ca)).await;
+    node.answer_check(&call, "known").await;
+    stream_update(&mut node, &gateway, &call).await;
+    let leg = node.legs[&call.call_id];
+    stream_bye(&mut node, &gateway, &call, leg).await;
+    gateway.kill().await;
+}
+
+#[tokio::test]
+async fn a_placed_tls_call_can_be_hung_up_after_two_restarts() {
+    let ([mut node], ca) = tls_nodes().await;
+    let db = stream_db(&node).await;
+    let fcm = MockFcm::start().await;
+    let gateway = Gateway::start_opts(db.url(), &fcm, trusting(&ca)).await;
+    let call = stream_outgoing(&mut node, &gateway).await;
+    gateway.kill().await;
+    let gateway = Gateway::start_opts(db.url(), &fcm, trusting(&ca)).await;
+    node.answer_check(&call, "known").await;
+    gateway.kill().await;
+
+    let soon = Options {
+        recheck: Duration::from_millis(200),
+        ..trusting(&ca)
+    };
+    let gateway = Gateway::start_opts(db.url(), &fcm, soon).await;
+    node.answer_check(&call, "known").await;
+    // And still on the slow repeat.
+    node.answer_check(&call, "known").await;
+    stream_hangup(&mut node, &gateway, &call).await;
+    gateway.kill().await;
+}
+
+#[tokio::test]
+async fn an_incoming_tls_call_takes_a_bye_on_the_registration_connection() {
+    let ([mut node], ca) = tls_nodes().await;
+    let db = stream_db(&node).await;
+    let mut fcm = MockFcm::start().await;
+    let gateway = Gateway::start_opts(db.url(), &fcm, trusting(&ca)).await;
+    let call = stream_incoming(&mut node, &mut fcm, &gateway, "tls-in").await;
+    gateway.kill().await;
+
+    node.registration = None;
+    let gateway = Gateway::start_opts(db.url(), &fcm, trusting(&ca)).await;
+    node.answer_check(&call, "known").await;
+    if node.registration.is_none() {
+        node.next("REGISTER ").await;
+    }
+    let registration = node.registration.unwrap();
+    stream_bye(&mut node, &gateway, &call, registration).await;
+    gateway.kill().await;
+}
+
+#[tokio::test]
+async fn calls_on_both_nodes_survive_and_the_registration_keeps_working() {
+    let ([mut a, mut b], ca) = tls_nodes().await;
+    let db = stream_db(&a).await;
+    let mut fcm = MockFcm::start().await;
+    let gateway = Gateway::start_opts(db.url(), &fcm, trusting(&ca)).await;
+    let there = stream_incoming(&mut a, &mut fcm, &gateway, "on-b").await;
+    let here = stream_incoming(&mut a, &mut fcm, &gateway, "on-a").await;
+    let placed = stream_outgoing(&mut b, &gateway).await;
+    gateway.kill().await;
+    let node_b = b.addr;
+    edit_saved(&db, "on-b", |saved| saved.pbx_addr = node_b).await;
+
+    a.registration = None;
+    let gateway = Gateway::start_opts(db.url(), &fcm, trusting(&ca)).await;
+    a.answer_check(&here, "known").await;
+    b.answer_check(&there, "known").await;
+    b.answer_check(&placed, "known").await;
+    if a.registration.is_none() {
+        a.next("REGISTER ").await;
+    }
+    let registration = a.registration.unwrap();
+
+    stream_update(&mut b, &gateway, &there).await;
+    stream_update(&mut a, &gateway, &here).await;
+    stream_hangup(&mut b, &gateway, &there).await;
+    stream_hangup(&mut b, &gateway, &placed).await;
+    stream_hangup(&mut a, &gateway, &here).await;
+    stream_incoming(&mut a, &mut fcm, &gateway, "new").await;
+    assert_eq!(a.registration, Some(registration));
+    assert!(!a.closed.contains(&registration));
+    gateway.kill().await;
+}
+
+#[tokio::test]
+async fn a_tls_call_answered_only_100_is_kept() {
+    let ([mut node], ca) = tls_nodes().await;
+    let db = stream_db(&node).await;
+    let fcm = MockFcm::start().await;
+    let gateway = Gateway::start_opts(db.url(), &fcm, trusting(&ca)).await;
+    let call = stream_outgoing(&mut node, &gateway).await;
+    gateway.kill().await;
+
+    let gateway = Gateway::start_opts(db.url(), &fcm, trusting(&ca)).await;
+    let check = node.next("OPTIONS ").await;
+    node.reply(&check, message::build_100_trying(&check.text).unwrap());
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(gateway.status(&call.token).await["status"], "active");
+    stream_hangup(&mut node, &gateway, &call).await;
+    gateway.kill().await;
+}
+
+#[tokio::test]
+async fn a_connection_lost_during_the_check_keeps_the_call_and_asks_again() {
+    let ([mut node], ca) = tls_nodes().await;
+    let db = stream_db(&node).await;
+    let fcm = MockFcm::start().await;
+    let gateway = Gateway::start_opts(db.url(), &fcm, trusting(&ca)).await;
+    let call = stream_outgoing(&mut node, &gateway).await;
+    gateway.kill().await;
+
+    let gateway = Gateway::start_opts(db.url(), &fcm, trusting(&ca)).await;
+    let first = node.next("OPTIONS ").await;
+    node.close(first.conn);
+    let again = loop {
+        let check = node.next("OPTIONS ").await;
+        if check.conn != first.conn {
+            break check;
+        }
+    };
+    assert!(header(&again.text, "Contact").contains(&again.from.to_string()));
+    node.reply(&again, verdict(&again.text, 200, Some("known")));
+    assert_eq!(gateway.status(&call.token).await["status"], "active");
+    stream_hangup(&mut node, &gateway, &call).await;
+    gateway.kill().await;
+}
+
+#[tokio::test]
+async fn a_tcp_call_the_pbx_does_not_know_is_ended() {
+    crate::sip::transport::install_default_crypto_provider();
+    let mut node = Node::start(None).await;
+    let db = stream_db(&node).await;
+    let fcm = MockFcm::start().await;
+    let gateway = Gateway::start(db.url(), &fcm).await;
+    let call = stream_outgoing(&mut node, &gateway).await;
+    gateway.kill().await;
+    let gateway = Gateway::start(db.url(), &fcm).await;
+    node.answer_check(&call, "unknown").await;
+    gateway.wait_status(&call.token, "ended").await;
+    gateway.kill().await;
+}
+
+/// A PBX that takes connections and never speaks must not hold up startup.
+#[tokio::test]
+async fn startup_does_not_wait_for_the_pbx() {
+    crate::sip::transport::install_default_crypto_provider();
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pbx = silent.local_addr().unwrap();
+    let db = DbFile::new();
+    let database = db.open().await;
+    for n in 0..3 {
+        let mut device = device(pbx, "tls");
+        device.id = format!("dev-{n}");
+        device.sip_username = format!("100{n}");
+        database.upsert_device(&device).await.unwrap();
+    }
+    let fcm = MockFcm::start().await;
+    let began = std::time::Instant::now();
+    let gateway = Gateway::start(db.url(), &fcm).await;
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        began.elapsed()
+    );
     gateway.kill().await;
 }

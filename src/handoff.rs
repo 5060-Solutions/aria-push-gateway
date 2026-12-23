@@ -191,6 +191,11 @@ pub struct ActiveCall {
     /// Media updates for this call: whether a re-INVITE of ours is being
     /// run and the newest update waiting for it.
     media_queue: std::sync::Mutex<MediaQueue>,
+    /// See [`SavedCall::offered_sdp`].
+    offered_sdp: std::sync::Mutex<Option<String>>,
+    /// A restored stream call of this device: the PBX may also send its
+    /// requests on the device's registration.
+    follows_registration: Option<String>,
     /// The ACK of our latest answered re-INVITE and its CSeq, re-sent if
     /// the PBX repeats its 2xx (our ACK was lost).
     reinvite_ack: std::sync::Mutex<Option<(u32, String)>>,
@@ -232,18 +237,18 @@ impl ActiveCall {
             ack_wait: std::sync::Mutex::new(None),
             last_2xx: std::sync::Mutex::new(None),
             media_queue: std::sync::Mutex::new(MediaQueue::default()),
+            offered_sdp: Default::default(),
+            follows_registration: None,
             reinvite_ack: std::sync::Mutex::new(None),
             _ended: None,
         }
     }
 
-    /// Whether `request` from the PBX belongs to this call's dialog and
-    /// arrived on the socket that owns it: same Call-ID, the PBX's tag in
-    /// From and ours in To (RFC 3261 §12.2.2).
-    fn owns_request(&self, request: &str, socket: &Arc<crate::sip::transport::SipSocket>) -> bool {
-        Arc::ptr_eq(&self.socket, socket)
-            && message::extract_header(request, "Call-ID").as_deref()
-                == Some(self.dialog.call_id.as_str())
+    /// Whether `request` from the PBX belongs to this call's dialog: same
+    /// Call-ID, the PBX's tag in From and ours in To (RFC 3261 §12.2.2). The
+    /// socket it arrived on is checked by [`HandoffManager::owns`].
+    fn in_dialog(&self, request: &str) -> bool {
+        message::extract_header(request, "Call-ID").as_deref() == Some(self.dialog.call_id.as_str())
             && message::extract_header(request, "From")
                 .and_then(|v| message::header_param(&v, "tag"))
                 == message::header_param(&self.dialog.remote, "tag")
@@ -251,6 +256,12 @@ impl ActiveCall {
     }
 
     /// What a restart needs to carry on this dialog.
+    fn offered_sdp(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.offered_sdp
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn saved(&self) -> SavedCall {
         SavedCall {
             token: self.token.clone(),
@@ -265,6 +276,7 @@ impl ActiveCall {
             dialog: self.dialog.clone(),
             local_cseq: self.local_cseq.load(Ordering::SeqCst),
             local_sdp: self.local_sdp.clone(),
+            offered_sdp: self.offered_sdp().clone(),
             contact: self.contact.clone(),
             originate: self.originate.clone(),
             originate_refer: self.originate_refer().clone(),
@@ -366,6 +378,8 @@ impl CallIdentity {
 /// Added to a restored call's CSeq, so it never goes backwards even when the
 /// last writes before the restart were lost.
 pub const RESTORE_CSEQ_JUMP: u32 = 100;
+/// How long a media update waits for its offer to be written.
+const OFFER_WRITE_WAIT: Duration = Duration::from_millis(250);
 
 /// How often a restored call the PBX cannot reach is checked again.
 const RECHECK_INTERVAL: Duration = Duration::from_secs(90);
@@ -1178,8 +1192,9 @@ pub struct HandoffManager {
     store: Option<CallStore>,
     /// Via branches of liveness checks in flight, and whether the PBX has
     /// sent anything back.
-    probes: std::sync::Mutex<HashMap<String, bool>>,
-    /// How long a liveness check waits for its final response.
+    /// The socket each device's registration is served on.
+    registration_sockets:
+        std::sync::Mutex<HashMap<String, std::sync::Weak<crate::sip::transport::SipSocket>>>,
     probe_timeout: Duration,
     recheck_interval: Duration,
 }
@@ -1337,7 +1352,7 @@ impl HandoffManager {
             refer_notify_timeout: REFER_NOTIFY_TIMEOUT,
             uas: Arc::new(ServerTransactions::default()),
             store: None,
-            probes: Default::default(),
+            registration_sockets: Default::default(),
             probe_timeout: transaction::TIMEOUT,
             recheck_interval: RECHECK_INTERVAL,
         }
@@ -1759,7 +1774,7 @@ impl HandoffManager {
         }
         let call_id = message::extract_header(ack, "Call-ID").unwrap_or_default();
         let active = self.active.read().await;
-        let Some(call) = active.get(&call_id).filter(|c| c.owns_request(ack, socket)) else {
+        let Some(call) = active.get(&call_id).filter(|c| self.owns(c, ack, socket)) else {
             tracing::debug!(call_id = %call_id, "ACK matches no transaction");
             return false;
         };
@@ -1838,7 +1853,7 @@ impl HandoffManager {
             let active = self.active.read().await;
             let call = active
                 .get(&call_id)
-                .filter(|c| c.owns_request(invite, socket))?;
+                .filter(|c| self.owns(c, invite, socket))?;
 
             if let Some((last_cseq, last)) = call.last_2xx().clone() {
                 if last_cseq == cseq {
@@ -2061,10 +2076,7 @@ impl HandoffManager {
     ) -> anyhow::Result<bool> {
         let notifies = {
             let active = self.active.read().await;
-            let Some(call) = active
-                .get(call_id)
-                .filter(|c| c.owns_request(refer, socket))
-            else {
+            let Some(call) = active.get(call_id).filter(|c| self.owns(c, refer, socket)) else {
                 return Ok(false);
             };
             let Some(marker) = &call.originate else {
@@ -2124,7 +2136,7 @@ impl HandoffManager {
         let call = {
             let mut active = self.active.write().await;
             match active.get(call_id) {
-                Some(c) if c.owns_request(bye_raw, socket) => active.remove(call_id),
+                Some(c) if self.owns(c, bye_raw, socket) => active.remove(call_id),
                 Some(_) => {
                     tracing::warn!(call_id = %call_id, "BYE does not match the call's dialog or socket");
                     None
@@ -2370,6 +2382,42 @@ impl HandoffManager {
             }
         });
         Ok(())
+    }
+
+    /// Whether `request` belongs to `call` and arrived on a socket that may
+    /// carry its dialog.
+    fn owns(
+        &self,
+        call: &ActiveCall,
+        request: &str,
+        socket: &Arc<crate::sip::transport::SipSocket>,
+    ) -> bool {
+        call.in_dialog(request)
+            && (Arc::ptr_eq(&call.socket, socket)
+                || call.follows_registration.as_ref().is_some_and(|device| {
+                    self.registration_sockets()
+                        .get(device)
+                        .is_some_and(|s| std::ptr::eq(s.as_ptr(), Arc::as_ptr(socket)))
+                }))
+    }
+
+    fn registration_sockets(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, std::sync::Weak<crate::sip::transport::SipSocket>>>
+    {
+        self.registration_sockets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Note the socket `device_id`'s registration is served on.
+    pub fn note_registration(
+        &self,
+        device_id: &str,
+        socket: &Arc<crate::sip::transport::SipSocket>,
+    ) {
+        self.registration_sockets()
+            .insert(device_id.to_string(), Arc::downgrade(socket));
     }
 
     /// Whether a ringing or active call, or an open client transaction,
@@ -2755,9 +2803,18 @@ impl HandoffManager {
                     call.next_cseq(),
                 );
                 drop(queue);
+                *call.offered_sdp() = Some(update.5.clone());
                 self.save(call);
                 update
             };
+            // Written before it is sent, so a crash from here on restores it.
+            // A slow database does not hold up the call.
+            if tokio::time::timeout(OFFER_WRITE_WAIT, self.flush())
+                .await
+                .is_err()
+            {
+                tracing::error!(call_id = %call_id, "A media offer is not written yet");
+            }
             let result = self
                 .run_reinvite(
                     call_id, &dialog, pbx_addr, &proxy_reg, &contact, &offer, cseq,
@@ -2786,13 +2843,18 @@ impl HandoffManager {
         let invite = build_reinvite(dialog, cseq, local_addr, &branch, contact, offer);
         message::warn_if_sdes_in_clear(socket.transport(), call_id, offer, "re-INVITE to PBX");
 
-        let response = self
+        let response = match self
             .refer_transaction(&socket, pbx_addr, &invite, &branch)
             .await
-            .map_err(|e| match e {
-                TransferError::Timeout => MediaUpdateError::Timeout,
-                other => MediaUpdateError::Send(other.to_string()),
-            })?;
+        {
+            Ok(response) => response,
+            // The outcome is unknown: the offer stays.
+            Err(TransferError::Timeout) => return Err(MediaUpdateError::Timeout),
+            Err(other) => {
+                self.withdraw_offer(call_id).await;
+                return Err(MediaUpdateError::Send(other.to_string()));
+            }
+        };
         let status = message::parse_status_code(&response).unwrap_or(500);
         if !(200..300).contains(&status) {
             // A non-2xx final response is ACKed in its own transaction.
@@ -2800,6 +2862,7 @@ impl HandoffManager {
                 let _ = socket.send_to(ack.as_bytes(), pbx_addr).await;
             }
             tracing::warn!(call_id = %call_id, status, "PBX refused the media update re-INVITE");
+            self.withdraw_offer(call_id).await;
             return Err(MediaUpdateError::Rejected(status));
         }
         let ack = build_in_dialog_request(
@@ -2817,11 +2880,20 @@ impl HandoffManager {
             .unwrap_or_default();
         if let Some(call) = self.active.write().await.get_mut(call_id) {
             call.local_sdp = offer.to_string();
+            *call.offered_sdp() = None;
             *call.reinvite_ack() = Some((cseq, ack));
             self.save(call);
         }
         tracing::info!(call_id = %call_id, "Media update re-INVITE answered");
         Ok(answer)
+    }
+
+    /// The PBX did not take an offered description.
+    async fn withdraw_offer(&self, call_id: &str) {
+        if let Some(call) = self.active.read().await.get(call_id) {
+            *call.offered_sdp() = None;
+            self.save(call);
+        }
     }
 
     /// The PBX repeated a 2xx to one of our re-INVITEs (our ACK was lost):
@@ -2933,9 +3005,6 @@ impl HandoffManager {
             return false;
         };
         if status < 200 {
-            if let Some(heard) = self.probes().get_mut(&branch) {
-                *heard = true;
-            }
             // A provisional response for a transaction of ours is ours.
             return lock_refers(&self.pending_refers).contains_key(&branch);
         }
@@ -3012,7 +3081,7 @@ impl HandoffManager {
             .read()
             .await
             .get(call_id)
-            .is_some_and(|c| c.owns_request(notify, socket));
+            .is_some_and(|c| self.owns(c, notify, socket));
         if !in_dialog {
             tracing::debug!(call_id = %call_id, "NOTIFY matches no dialog on this socket");
             return false;
@@ -3168,6 +3237,7 @@ impl HandoffManager {
         &self,
         saved: SavedCall,
         proxy_reg: Arc<RwLock<super::sip::proxy::ProxyRegistration>>,
+        follows_registration: Option<String>,
     ) -> oneshot::Receiver<()> {
         let (socket, identity) = {
             let reg = proxy_reg.read().await;
@@ -3187,7 +3257,11 @@ impl HandoffManager {
             None,
         );
         call.created_at = saved.created_at;
-        call.local_sdp = saved.local_sdp;
+        call.follows_registration = follows_registration;
+        // The offered description, if any: the phone has moved to it, and
+        // the PBX may have accepted it.
+        call.local_sdp = saved.offered_sdp.unwrap_or(saved.local_sdp);
+        call.local_addr = local_addr;
         // The Contact names the address the PBX is to use from now on.
         call.contact = saved
             .contact
@@ -3233,24 +3307,54 @@ impl HandoffManager {
     }
 
     /// After a restore: end a call whose media stopped with the old process,
-    /// else ask the PBX whether it still has the dialog. With `unreachable`
-    /// (the PBX's own requests can no longer get here) ask again until the
-    /// call is over.
-    pub fn check_restored(self: &Arc<Self>, call_id: String, relayed: bool, unreachable: bool) {
-        let this = Arc::clone(self);
-        tokio::spawn(async move {
-            if relayed {
-                tracing::warn!(call_id = %call_id, "Ending a relayed call: its media stopped with the restart");
-                if let Err(e) = this.end_call_with_bye(&call_id, Some("no_media")).await {
-                    tracing::warn!(call_id = %call_id, "Failed to end a relayed call: {e}");
+    /// else keep asking the PBX whether it still has the dialog: at once
+    /// (which also shows it our new connection), when the connection is
+    /// replaced, and slowly after that.
+    pub async fn check_restored(self: &Arc<Self>, call_id: String, relayed: bool) {
+        if relayed {
+            tracing::warn!(call_id = %call_id, "Ending a relayed call: its media stopped with the restart");
+            if let Err(e) = self.end_call_with_bye(&call_id, Some("no_media")).await {
+                tracing::warn!(call_id = %call_id, "Failed to end a relayed call: {e}");
+            }
+            return;
+        }
+        self.resume_transfer(&call_id).await;
+        let mut failures = self
+            .active
+            .read()
+            .await
+            .get(&call_id)
+            .and_then(|c| c.socket.flow().map(|f| f.failures()));
+        let mut backoff = SIP_T1;
+        loop {
+            let wait = match self.check_dialog(&call_id).await {
+                Check::Over => return,
+                Check::Asked => {
+                    backoff = SIP_T1;
+                    self.recheck_interval
                 }
-                return;
+                Check::Unsent => {
+                    let wait = backoff.min(self.recheck_interval);
+                    backoff = (backoff * 2).min(self.recheck_interval);
+                    wait
+                }
+            };
+            let replaced = async {
+                if let Some(failures) = failures.as_mut() {
+                    if failures.changed().await.is_ok() {
+                        // Not at once, lest a PBX that closes every
+                        // connection is asked in a tight loop.
+                        tokio::time::sleep(SIP_T1).await;
+                        return;
+                    }
+                }
+                std::future::pending().await
+            };
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = replaced => {}
             }
-            this.resume_transfer(&call_id).await;
-            while this.probe(&call_id).await && unreachable {
-                tokio::time::sleep(this.recheck_interval).await;
-            }
-        });
+        }
     }
 
     /// Wait again for the outcome of a transfer the restart interrupted.
@@ -3274,106 +3378,121 @@ impl HandoffManager {
         self.watch_transfer(call_id, consult).await;
     }
 
-    fn probes(&self) -> std::sync::MutexGuard<'_, HashMap<String, bool>> {
-        self.probes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Ask the PBX about a dialog with a re-INVITE carrying the unchanged
-    /// session (a session refresh, which also gives it our Contact). The PBX
-    /// answers every OPTIONS with 200, so that would tell nothing.
-    ///
-    /// Gone: 481 or 408, a 401/403/404/407 (the PBX no longer knows the
-    /// dialog and took the INVITE for a new call), or no response at all.
-    /// Returns whether the call is still active.
-    async fn probe(self: &Arc<Self>, call_id: &str) -> bool {
-        // Take the call's re-INVITE turn, so no media update overlaps.
-        let (dialog, pbx_addr, proxy_reg, contact, sdp, cseq) = loop {
-            {
-                let active = self.active.read().await;
-                let Some(call) = active.get(call_id) else {
-                    return false;
-                };
-                let taken = !std::mem::replace(&mut lock_media(&call.media_queue).running, true);
-                if taken {
-                    let turn = (
-                        call.dialog.clone(),
-                        call.pbx_addr,
-                        call.proxy_reg.clone(),
-                        call.contact.clone(),
-                        call.local_sdp.clone(),
-                        call.next_cseq(),
-                    );
-                    self.save(call);
-                    break turn;
-                }
-            }
-            tokio::time::sleep(SIP_T1).await;
+    /// Connect a restored stream call and put the connection's address in its
+    /// Contact.
+    async fn connect_restored(&self, call_id: &str) -> std::io::Result<()> {
+        let (socket, proxy_reg) = match self.active.read().await.get(call_id) {
+            Some(call) => (call.socket.clone(), call.proxy_reg.clone()),
+            None => return Ok(()),
         };
-        let (socket, local_addr, tls_name) = {
-            let reg = proxy_reg.read().await;
-            (
-                reg.socket.clone(),
-                reg.local_addr,
-                reg.tls_name_for(pbx_addr),
-            )
+        let Some(flow) = socket.flow() else {
+            return Ok(());
         };
-        if let Some(flow) = socket.flow() {
-            if let Err(e) = flow.ensure(pbx_addr, &tls_name).await {
-                tracing::debug!(call_id = %call_id, "Cannot reconnect to the PBX: {e}");
+        flow.connect_home().await?;
+        let Some(local_addr) = flow.local_addr() else {
+            return Ok(());
+        };
+        proxy_reg.write().await.local_addr = local_addr;
+        if let Some(call) = self.active.write().await.get_mut(call_id) {
+            if call.local_addr != local_addr {
+                call.contact = call
+                    .contact
+                    .replace(&call.local_addr.to_string(), &local_addr.to_string());
+                call.local_addr = local_addr;
+                self.save(call);
             }
         }
-        let branch = message::generate_branch();
-        let invite = build_reinvite(&dialog, cseq, local_addr, &branch, &contact, &sdp);
-        self.probes().insert(branch.clone(), false);
-        let answer = self
-            .transaction(&socket, pbx_addr, &invite, &branch, self.probe_timeout)
-            .await;
-        let heard = self.probes().remove(&branch).unwrap_or(false);
+        Ok(())
+    }
 
-        // `Some(send_bye)` when the call is over.
-        let over = match &answer {
-            Ok(response) => {
-                let status = message::parse_status_code(response).unwrap_or(500);
-                if (200..300).contains(&status) {
-                    let ack = build_in_dialog_request(
-                        "ACK",
-                        &dialog,
-                        cseq,
-                        local_addr,
-                        &message::generate_branch(),
-                        "",
-                    );
-                    let _ = socket.send_to(ack.as_bytes(), pbx_addr).await;
-                    if let Some(call) = self.active.read().await.get(call_id) {
-                        *call.reinvite_ack() = Some((cseq, ack));
-                        self.save(call);
-                    }
-                } else if let Some(ack) = message::build_non2xx_ack(&invite, response) {
-                    let _ = socket.send_to(ack.as_bytes(), pbx_addr).await;
+    /// Ask the PBX about a dialog with an OPTIONS inside it, which also shows
+    /// it where we now are. The call ends only if the PBX says it does not
+    /// know the dialog, or answers 481.
+    async fn check_dialog(&self, call_id: &str) -> Check {
+        if let Err(e) = self.connect_restored(call_id).await {
+            tracing::debug!(call_id = %call_id, "Cannot reconnect to the PBX: {e}");
+            return if self.active.read().await.contains_key(call_id) {
+                Check::Unsent
+            } else {
+                Check::Over
+            };
+        }
+        let (dialog, pbx_addr, proxy_reg, contact, cseq) = {
+            let active = self.active.read().await;
+            let Some(call) = active.get(call_id) else {
+                return Check::Over;
+            };
+            let turn = (
+                call.dialog.clone(),
+                call.pbx_addr,
+                call.proxy_reg.clone(),
+                call.contact.clone(),
+                call.next_cseq(),
+            );
+            self.save(call);
+            turn
+        };
+        let (socket, local_addr) = {
+            let reg = proxy_reg.read().await;
+            (reg.socket.clone(), reg.local_addr)
+        };
+        let branch = message::generate_branch();
+        let contact_header = if contact.is_empty() {
+            String::new()
+        } else {
+            format!("Contact: <{contact}>\r\n")
+        };
+        let options = build_in_dialog_request(
+            "OPTIONS",
+            &dialog,
+            cseq,
+            local_addr,
+            &branch,
+            &contact_header,
+        );
+        // A connection that fails takes the question with it: a
+        // retransmission on the next one would carry this one's Contact.
+        let broken = socket.flow().map(|f| f.failures());
+        let broken = async {
+            if let Some(mut broken) = broken {
+                if broken.changed().await.is_ok() {
+                    return;
                 }
-                // No BYE: the PBX has said there is nothing to end.
-                matches!(status, 401 | 403 | 404 | 407 | 408 | 481).then_some(false)
             }
-            Err(TransferError::Timeout) if !heard => Some(true),
-            Err(_) => None,
+            std::future::pending().await
         };
-        let Some(send_bye) = over else {
-            tracing::info!(call_id = %call_id, "Restored call is still up");
-            // Send any media update that waited, and give the turn back.
-            self.run_media_updates(call_id).await;
-            return true;
+        let answered = tokio::select! {
+            biased;
+            () = broken => return Check::Unsent,
+            answered = self.transaction(&socket, pbx_addr, &options, &branch, self.probe_timeout) => answered,
         };
+        let response = match answered {
+            Ok(response) => response,
+            Err(TransferError::Send(_)) => return Check::Unsent,
+            Err(_) => return Check::Asked,
+        };
+        let unknown = message::parse_status_code(&response) == Some(481)
+            || message::extract_header(&response, "X-Aria-Dialog")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("unknown"));
+        if !unknown {
+            return Check::Asked;
+        }
         tracing::info!(call_id = %call_id, "Restored call is over at the PBX");
-        if let Err(e) = self
-            .end_call(call_id, Some("bye_from_remote"), send_bye)
-            .await
-        {
+        if let Err(e) = self.end_call(call_id, Some("bye_from_remote"), false).await {
             tracing::debug!(call_id = %call_id, "Restored call already gone: {e}");
         }
-        false
+        Check::Over
     }
+}
+
+/// What came of one check of a restored call.
+enum Check {
+    /// The call is no longer active.
+    Over,
+    /// The PBX was asked; the call stays.
+    Asked,
+    /// The question could not be sent; the call stays.
+    Unsent,
 }
 
 /// A re-INVITE on `dialog` offering `sdp`, with our Contact.

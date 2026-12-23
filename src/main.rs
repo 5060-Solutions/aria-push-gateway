@@ -80,6 +80,10 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Aria Push Gateway v{}", env!("CARGO_PKG_VERSION"));
     tracing::info!("Public URL: {}", config.server.public_url);
 
+    // Held for the life of the process, and taken before anything acts.
+    let _database_lock = db::Database::lock_exclusive(&config.database.url)
+        .map_err(|e| anyhow::anyhow!("refusing to start: {e}"))?;
+
     // Initialize database
     let db = db::Database::connect(&config.database.url).await?;
     tracing::info!("Database ready");
@@ -125,15 +129,27 @@ async fn main() -> anyhow::Result<()> {
     let handoff =
         Arc::new(handoff::HandoffManager::new().with_store(call_store::CallStore::new(db.clone())));
 
+    // Bound before anything is restored, so a taken port fails first; serving
+    // starts once the calls are back.
+    let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
+
     // Restore device registrations and the calls that were up
     let devices = db
         .list_active_devices()
         .await
         .map_err(|e| anyhow::anyhow!("refusing to start: cannot restore devices: {e}"))?;
     tracing::info!("Restoring {} device registrations", devices.len());
-    sip_proxy
-        .restore(&db, devices, push_manager.clone(), handoff.clone())
-        .await;
+    tokio::select! {
+        _ = sip_proxy.restore(&db, devices, push_manager.clone(), handoff.clone()) => {}
+        _ = terminate.recv() => {
+            tracing::info!("SIGTERM while starting — stopping");
+            return Ok(());
+        }
+        _ = interrupt.recv() => {
+            tracing::info!("SIGINT while starting — stopping");
+            return Ok(());
+        }
+    }
 
     let token_issuer_key = config.auth.resolve_token_issuer_key();
     config
@@ -161,7 +177,6 @@ async fn main() -> anyhow::Result<()> {
         token_issuer_key,
     );
 
-    let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
     tracing::info!("Listening on {}", listen_addr);
 
     // No wait for calls or requests to finish: calls are picked up again by

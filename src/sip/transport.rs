@@ -257,7 +257,12 @@ impl SipSocket {
     pub async fn send_to(&self, buf: &[u8], dest: SocketAddr) -> io::Result<usize> {
         match &self.kind {
             Kind::Udp(s) => s.send_to(buf, dest).await,
-            Kind::Stream(f) => f.send(buf, dest),
+            Kind::Stream(f) => {
+                if f.home.get().is_some_and(|(peer, _)| *peer == dest) {
+                    f.connect_home().await?;
+                }
+                f.send(buf, dest)
+            }
         }
     }
 
@@ -307,6 +312,11 @@ impl Drop for Conn {
 /// A TCP/TLS flow to the registrar: one connection at a time, replaced on
 /// reconnect, with a stable inbound queue.
 pub struct Flow {
+    /// The one peer of a flow that carries a single restored call, and the
+    /// name its certificate is checked against.
+    home: std::sync::OnceLock<(SocketAddr, String)>,
+    /// One connect at a time.
+    connecting: tokio::sync::Mutex<()>,
     transport: Transport,
     tls: Option<TlsClient>,
     conn: Mutex<Option<Conn>>,
@@ -341,6 +351,8 @@ impl Flow {
             tls,
             conn: Mutex::new(None),
             next_generation: AtomicU64::new(1),
+            home: std::sync::OnceLock::new(),
+            connecting: Default::default(),
             inbound_tx,
             inbound_rx: tokio::sync::Mutex::new(inbound_rx),
             failures: watch::channel(0).0,
@@ -412,6 +424,7 @@ impl Flow {
     /// checked against `server_name`). A connection to another peer is
     /// closed first. Fails when the connect or handshake fails or times out.
     pub async fn ensure(self: &Arc<Self>, peer: SocketAddr, server_name: &str) -> io::Result<()> {
+        let _connecting = self.connecting.lock().await;
         if self.peer() == Some(peer) {
             return Ok(());
         }
@@ -443,6 +456,20 @@ impl Flow {
         });
         tracing::info!(transport = ?self.transport, %peer, %local, "SIP flow connected");
         Ok(())
+    }
+
+    /// Make `peer` this flow's one peer: a send to it connects first when
+    /// the flow is down.
+    pub fn set_home(&self, peer: SocketAddr, server_name: String) {
+        let _ = self.home.set((peer, server_name));
+    }
+
+    /// Connect to the peer given to [`Self::set_home`], if not connected.
+    pub async fn connect_home(self: &Arc<Self>) -> io::Result<()> {
+        match self.home.get() {
+            Some((peer, name)) => self.ensure(*peer, name).await,
+            None => Ok(()),
+        }
     }
 
     async fn open(

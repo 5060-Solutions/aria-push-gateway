@@ -387,7 +387,7 @@ the field ignore it and ring the call as usual.
 
 Media goes directly between the app and the PBX, so a call outlives the
 gateway process. The gateway saves each answered call's SIP dialog in its
-database and picks it up again at startup, before the HTTP API listens, so a
+database and picks it up again at startup, before the HTTP API answers, so a
 deploy or a crash does not end calls. Calls still ringing are not saved.
 Recently ended calls are saved too, so `/status` keeps reporting `ended` and
 its `reason` for two minutes. A database error is logged and never fails or
@@ -396,19 +396,28 @@ delays a call.
 - **UDP:** the call's local port is bound again, and the device's registration
   takes it back, so the Contact the PBX has stays good. The gateway must keep
   its address as well (in Docker, use host networking). If the port or address
-  changed, the PBX may still send its requests to the old one; the gateway
-  then re-checks the call every 90 seconds.
-- **TCP and TLS:** the old connection is gone and the gateway opens a new one,
-  so requests from the app work. An incoming call goes on its device's
-  registration, where aria-cloud-pbx sends the PBX's requests (a BYE when the
-  other side hangs up) once the old connection has closed. A call placed from
-  the app has no registration for the PBX to follow, so those requests do not
-  arrive. The gateway re-checks every restored stream call every 90 seconds.
-- **The check:** an in-dialog re-INVITE with the unchanged session (the PBX
-  answers any OPTIONS with 200, known dialog or not). `481`, `408`, a `401`,
-  `403`, `404` or `407` (the PBX no longer knows the dialog) or no response at
-  all ends the call as `bye_from_remote`. Until then `/status` reports it as
-  it was. The next CSeq jumps ahead by 100, in case the last writes were lost.
+  changed, the PBX may still send its requests to the old one.
+- **TCP and TLS:** the old connection is gone. Each restored call gets a
+  connection of its own to the PBX node it was on, whichever node its device
+  registers with. The PBX moves a dialog's signaling to a new connection when
+  an in-dialog request arrives on it and the old one has closed, so the check
+  below also shows it where to send its own requests. A PBX that does not do
+  that sends an incoming call's requests to the device's registration, which
+  the gateway accepts.
+- **The check:** an in-dialog `OPTIONS` with the current Contact, sent once the
+  call's connection is up (and its device has registered, for at most 5 s),
+  again when that connection is replaced, and every 90 seconds. aria-cloud-pbx
+  answers with `X-Aria-Dialog: known` or `unknown`. Only `unknown`, or `481`,
+  ends the call (`bye_from_remote`); silence, a send error, a missing header
+  and every other status keep it, and no BYE is sent for them. The app ends a
+  call whose audio has stopped by its own rule. The next CSeq jumps ahead by
+  100, in case the last writes were lost.
+- **A media update in flight:** the offer is saved before it is sent. After a
+  crash before the answer, the offer is the session restored: the phone has
+  moved to it, and the PBX may have accepted it.
+- **Startup:** the HTTP API answers without waiting for connections or
+  REGISTERs. One gateway may use a database at a time (`<database>.lock`); a
+  second one refuses to start.
 - A call the gateway was relaying media for cannot come back with its audio
   and is ended (`no_media`). A call saved more than 24 hours ago, or whose
   device is gone, is dropped.

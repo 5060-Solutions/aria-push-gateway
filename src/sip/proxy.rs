@@ -67,6 +67,10 @@ impl SipAccountConfig {
     }
 }
 
+async fn handoff_of(reg: &Arc<RwLock<ProxyRegistration>>) -> Arc<HandoffManager> {
+    reg.read().await.handoff.clone()
+}
+
 /// What [`ProxyRegistration::for_call`] is made of.
 struct CallRegistration {
     device_id: String,
@@ -203,6 +207,10 @@ impl ProxyRegistration {
     #[cfg(test)]
     pub(crate) fn set_originate(&mut self, originate: bool) {
         self.config.originate = originate;
+    }
+
+    fn is_registered(&self) -> bool {
+        matches!(self.state, ProxyState::Registered)
     }
 
     /// What carries one call's dialog on a socket of its own: it never
@@ -654,27 +662,20 @@ impl SipProxyManager {
         push_manager: Arc<PushManager>,
         handoff: Arc<HandoffManager>,
     ) -> anyhow::Result<()> {
-        self.start_registration(
-            device_id,
-            config,
-            push_manager,
-            handoff,
-            &mut None,
-            &mut Vec::new(),
-        )
-        .await
+        self.start_registration(device_id, config, push_manager, handoff, None)
+            .await
     }
 
-    /// [`Self::register_device`]; with `restoring`, takes over the device's
-    /// saved calls before serving its socket, which for UDP is theirs.
+    /// [`Self::register_device`]; with `restore` (at startup), takes over the
+    /// device's saved calls before serving its socket, and connects in the
+    /// background.
     async fn start_registration(
         &self,
         device_id: String,
         config: SipAccountConfig,
         push_manager: Arc<PushManager>,
         handoff: Arc<HandoffManager>,
-        restoring: &mut Option<restore::Restoring>,
-        installed: &mut Vec<restore::Installed>,
+        mut restore: Option<&mut restore::DeviceRestore>,
     ) -> anyhow::Result<()> {
         tracing::info!(
             device = %device_id,
@@ -687,14 +688,19 @@ impl SipProxyManager {
         // Resolve server address via SRV lookup (with A record fallback, and
         // the fallback registrar for a registrar unknown to DNS).
         let registrar = config.effective_registrar().to_string();
-        let target = self
-            .resolver
-            .resolve_registrar(
-                &registrar,
-                config.port,
-                super::resolver::Wanted::parse(&config.transport),
-            )
-            .await?;
+        let prefetched = restore.as_deref_mut().and_then(|r| r.target.take());
+        let target = match prefetched {
+            Some(target) => target?,
+            None => {
+                self.resolver
+                    .resolve_registrar(
+                        &registrar,
+                        config.port,
+                        super::resolver::Wanted::parse(&config.transport),
+                    )
+                    .await?
+            }
+        };
         if target.fell_back {
             self.warn_fallback(&device_id, &registrar, &target.host);
         }
@@ -720,14 +726,13 @@ impl SipProxyManager {
         let server_addr = machine.current();
         let transport = resolved.transport;
 
-        // A UDP registration takes the calls on the socket it takes back. A
-        // stream's connection is gone, but the PBX sends a call's requests to
-        // the registration's new one, so the calls go with it.
-        let takes_over = restoring.as_ref().is_some_and(|r| r.transport == transport);
-        let saved_socket = restoring
-            .as_ref()
-            .filter(|_| takes_over)
-            .and_then(|r| r.socket.clone());
+        // A UDP registration takes back the socket of its calls.
+        let saved_socket = restore
+            .as_deref()
+            .and_then(|r| r.restoring.as_ref())
+            .filter(|_| transport == Transport::Udp)
+            .map(|r| r.socket.clone());
+        let takes_over = saved_socket.is_some();
         let socket = match saved_socket {
             Some(socket) => socket,
             None => self.new_socket(transport).await?,
@@ -785,10 +790,15 @@ impl SipProxyManager {
             tls: self.tls.clone(),
         }));
 
+        handoff_of(&reg)
+            .await
+            .note_registration(&device_id, &socket);
         if takes_over {
-            if let Some(saved) = restoring.take() {
-                let handoff = reg.read().await.handoff.clone();
-                saved.install(&handoff, &reg, installed).await;
+            if let Some(restore) = restore.as_deref_mut() {
+                if let Some(saved) = restore.restoring.take() {
+                    let handoff = handoff_of(&reg).await;
+                    saved.install(&handoff, &reg, &mut restore.installed).await;
+                }
             }
         }
 
@@ -805,10 +815,20 @@ impl SipProxyManager {
         }
 
         // Initial REGISTER (and the trust list) as the machine asks.
-        if Self::execute(&reg, start_actions).await {
-            Self::drive(&reg, Event::SocketError).await;
+        let first = {
+            let reg = reg.clone();
+            async move {
+                if Self::execute(&reg, start_actions).await {
+                    Self::drive(&reg, Event::SocketError).await;
+                }
+                Self::spawn_supervisor(reg, lookups_rx);
+            }
+        };
+        if restore.is_some() {
+            tokio::spawn(first);
+        } else {
+            first.await;
         }
-        Self::spawn_supervisor(reg.clone(), lookups_rx);
 
         // Spawn receive loop for this device
         let reg_clone = reg.clone();
@@ -1025,6 +1045,12 @@ impl SipProxyManager {
                         }
                         if let Some(local) = flow.local_addr() {
                             reg.write().await.local_addr = local;
+                        }
+                        // Retired or removed while connecting: no REGISTER.
+                        let r = reg.read().await;
+                        let stopped = r.unregistering || *r.stop.borrow();
+                        if stopped {
+                            continue;
                         }
                     } else if moved {
                         // The route to the new target may leave from another
@@ -1478,9 +1504,14 @@ impl SipProxyManager {
 
         match method.as_str() {
             "REGISTER" => Self::handle_register_response(reg, text, status).await,
-            // Any final answer to a health-check ping proves the PBX is up.
+            // An answer to a restored call's check, or to a health-check
+            // ping: any final one of those proves the PBX is up.
             "OPTIONS" => {
-                if status >= 200 {
+                let (handoff, socket) = {
+                    let r = reg.read().await;
+                    (r.handoff.clone(), r.socket.clone())
+                };
+                if !handoff.handle_refer_response_on(text, &socket).await && status >= 200 {
                     Self::drive(reg, Event::OptionsResponse { from }).await;
                 }
                 Ok(())
@@ -1908,7 +1939,7 @@ impl SipProxyManager {
                     }
                 } else {
                     match message::extract_cseq_method(text).as_deref() {
-                        Some("REFER" | "BYE") => {
+                        Some("REFER" | "BYE" | "OPTIONS") => {
                             handoff.handle_refer_response_on(text, &socket).await;
                         }
                         // The PBX didn't get our ACK and repeats its 2xx.

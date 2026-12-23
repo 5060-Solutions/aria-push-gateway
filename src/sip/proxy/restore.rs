@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
@@ -21,6 +22,7 @@ use crate::db::{Database, DeviceRecord};
 use crate::handoff::{CallOwner, HandoffManager};
 use crate::push::PushManager;
 use crate::sip::message;
+use crate::sip::resolver::RegistrarTarget;
 use crate::sip::transport::{tls_server_name, SipSocket, Transport};
 use crate::sip::trust::SourcePolicy;
 
@@ -33,11 +35,9 @@ struct Restorable {
     account: SipAccountConfig,
 }
 
-/// The calls a device's registration takes over.
+/// The UDP socket a device's registration takes over, with the calls on it.
 pub(super) struct Restoring {
-    pub(super) transport: Transport,
-    /// The UDP socket they were on, bound again.
-    pub(super) socket: Option<Arc<SipSocket>>,
+    pub(super) socket: Arc<SipSocket>,
     calls: Vec<Restorable>,
 }
 
@@ -45,8 +45,24 @@ pub(super) struct Restoring {
 pub(super) struct Installed {
     call_id: String,
     relayed: bool,
-    unreachable: bool,
+    /// Its device's registration, which the first check waits for.
+    device_id: Option<String>,
 }
+
+/// What [`SipProxyManager::start_registration`] does differently at startup:
+/// it takes over saved calls, and connects and registers in the background.
+pub(super) struct DeviceRestore {
+    pub(super) restoring: Option<Restoring>,
+    pub(super) installed: Vec<Installed>,
+    /// The registrar, resolved for all devices at once.
+    pub(super) target: Option<anyhow::Result<RegistrarTarget>>,
+}
+
+/// How long a restored call's first check waits for its device to register.
+const REGISTRATION_WAIT: Duration = Duration::from_secs(5);
+
+/// Registrars resolved, by registrar, port and transport.
+type Targets = HashMap<(String, u16, String), Result<RegistrarTarget, String>>;
 
 /// The sockets for the saved UDP ports, by saved port.
 type Sockets = HashMap<u16, Arc<SipSocket>>;
@@ -59,22 +75,23 @@ impl Restoring {
         reg: &Arc<RwLock<ProxyRegistration>>,
         installed: &mut Vec<Installed>,
     ) {
-        let local_addr = reg.read().await.local_addr;
+        let device_id = reg.read().await.device_id.clone();
         for Restorable { call, .. } in self.calls {
             installed.push(Installed {
                 call_id: call.call_id.clone(),
                 relayed: call.relayed,
-                unreachable: call.local_addr != local_addr,
+                device_id: Some(device_id.clone()),
             });
-            handoff.restore_call(call, reg.clone()).await;
+            handoff.restore_call(call, reg.clone(), None).await;
         }
     }
 }
 
 impl SipProxyManager {
     /// Register `devices` and bring back the calls saved in `db`. Returns
-    /// once every call is active again; each is then checked against the PBX
-    /// in the background.
+    /// once every call is active again, without waiting for the PBX:
+    /// connections, REGISTERs and the checks of the calls go on in the
+    /// background.
     pub async fn restore(
         &self,
         db: &Database,
@@ -86,39 +103,82 @@ impl SipProxyManager {
         let mut calls = load_calls(db).await;
         // Reserved before any registration binds a port of its own.
         let sockets = reserve_sockets(&calls).await;
+        let targets = self.resolve_all(&devices, &calls).await;
         let mut installed = Vec::new();
 
         for device in devices {
             // Register push token so incoming calls can send notifications
             push_manager.register_device(device.clone()).await;
 
-            let mut restoring = claim(&device, &mut calls, &sockets);
+            let config = device.sip_config();
+            let mut restore = DeviceRestore {
+                restoring: claim(&device.id, &mut calls, &sockets),
+                installed: Vec::new(),
+                target: target_of(&targets, &config),
+            };
             let registered = self
                 .start_registration(
                     device.id.clone(),
-                    device.sip_config(),
+                    config,
                     push_manager.clone(),
                     handoff.clone(),
-                    &mut restoring,
-                    &mut installed,
+                    Some(&mut restore),
                 )
                 .await;
             if let Err(e) = registered {
                 tracing::warn!("Failed to restore registration for {}: {}", device.id, e);
             }
+            installed.append(&mut restore.installed);
             // Not taken over by the registration: restored on their own.
-            if let Some(left) = restoring {
+            if let Some(left) = restore.restoring {
                 calls.extend(left.calls);
             }
         }
 
-        self.restore_alone(calls, &sockets, &handoff, &mut installed)
+        self.restore_alone(calls, &sockets, &targets, &handoff, &mut installed)
             .await;
 
         tracing::info!("Restored {} active calls", installed.len());
         for call in installed {
-            handoff.check_restored(call.call_id, call.relayed, call.unreachable);
+            let registration = match &call.device_id {
+                Some(id) => self.registrations.read().await.get(id).cloned(),
+                None => None,
+            };
+            let handoff = handoff.clone();
+            tokio::spawn(async move {
+                if let Some(registration) = registration {
+                    registered(&registration).await;
+                }
+                handoff.check_restored(call.call_id, call.relayed).await;
+            });
         }
+    }
+
+    /// Resolve every registrar the devices and calls need, all at once, so a
+    /// slow lookup holds startup back once and not once per device.
+    async fn resolve_all(&self, devices: &[DeviceRecord], calls: &[Restorable]) -> Targets {
+        let mut lookups = tokio::task::JoinSet::new();
+        let mut asked = std::collections::HashSet::new();
+        let accounts = devices
+            .iter()
+            .map(DeviceRecord::sip_config)
+            .chain(calls.iter().map(|r| r.account.clone()));
+        for account in accounts {
+            let key = target_key(&account);
+            if !asked.insert(key.clone()) {
+                continue;
+            }
+            let resolver = self.resolver.clone();
+            lookups.spawn(async move {
+                let wanted = super::super::resolver::Wanted::parse(&key.2);
+                let target = resolver
+                    .resolve_registrar(&key.0, key.1, wanted)
+                    .await
+                    .map_err(|e| e.to_string());
+                (key, target)
+            });
+        }
+        lookups.join_all().await.into_iter().collect()
     }
 
     /// Restore calls that no registration's socket carries, with one receive
@@ -127,6 +187,7 @@ impl SipProxyManager {
         &self,
         calls: Vec<Restorable>,
         sockets: &Sockets,
+        targets: &Targets,
         handoff: &Arc<HandoffManager>,
         installed: &mut Vec<Installed>,
     ) {
@@ -140,8 +201,9 @@ impl SipProxyManager {
         let mut served: Vec<Served> = Vec::new();
 
         for Restorable { call, account } in calls {
-            let (ips, host) = self.call_peers(&account, call.pbx_addr).await;
-            let (socket, local_addr, host) = if call.transport == Transport::Udp.param() {
+            let (ips, host) = self.call_peers(&account, call.pbx_addr, targets);
+            let udp = call.transport == Transport::Udp.param();
+            let (socket, local_addr) = if udp {
                 let Some(socket) = sockets.get(&call.local_addr.port()) else {
                     tracing::error!(call_id = %call.call_id, "No socket for a saved call");
                     continue;
@@ -152,9 +214,11 @@ impl SipProxyManager {
                 let ip = Self::local_ip_towards(call.pbx_addr)
                     .await
                     .unwrap_or_else(|| call.local_addr.ip());
-                (socket.clone(), SocketAddr::new(ip, port), host)
+                (socket.clone(), SocketAddr::new(ip, port))
             } else {
-                // The old connection ended with the old process.
+                // The old connection ended with the old process. Each call
+                // gets one of its own to its node: the registration's may be
+                // to another, and moves when the registrar does.
                 let Some(transport) = Transport::parse(&call.transport) else {
                     tracing::warn!(call_id = %call.call_id, "Saved call has an unknown transport");
                     continue;
@@ -166,16 +230,17 @@ impl SipProxyManager {
                         continue;
                     }
                 };
-                let mut local_addr = call.local_addr;
                 if let Some(flow) = socket.flow() {
-                    if let Err(e) = flow.ensure(call.pbx_addr, &host).await {
-                        tracing::warn!(call_id = %call.call_id, "Cannot reconnect to the PBX: {e}");
-                    }
-                    local_addr = flow.local_addr().unwrap_or(local_addr);
+                    flow.set_home(call.pbx_addr, host.clone());
                 }
-                (socket, local_addr, host)
+                // Replaced once the flow connects.
+                (socket, call.local_addr)
             };
 
+            let owner_device = match &call.owner {
+                CallOwner::Device(id) => Some(id.clone()),
+                CallOwner::User(_) => None,
+            };
             let device_id = match &call.owner {
                 CallOwner::Device(id) => id.clone(),
                 CallOwner::User(_) => {
@@ -197,10 +262,11 @@ impl SipProxyManager {
             installed.push(Installed {
                 call_id: call.call_id.clone(),
                 relayed: call.relayed,
-                unreachable: call.local_addr != local_addr || socket.flow().is_some(),
+                device_id: owner_device.clone(),
             });
             let call_id = call.call_id.clone();
-            let ended = handoff.restore_call(call, reg).await;
+            let follows = owner_device.filter(|_| !udp);
+            let ended = handoff.restore_call(call, reg, follows).await;
 
             let index = served.iter().position(|s| Arc::ptr_eq(&s.socket, &socket));
             match index.and_then(|i| served.get_mut(i)) {
@@ -242,22 +308,18 @@ impl SipProxyManager {
 
     /// Who may speak on a restored call's own socket, and the name its PBX's
     /// TLS certificate is checked against.
-    async fn call_peers(
+    fn call_peers(
         &self,
         account: &SipAccountConfig,
         pbx_addr: SocketAddr,
+        targets: &Targets,
     ) -> (Vec<std::net::IpAddr>, String) {
         let registrar = account.effective_registrar();
         let mut ips = vec![pbx_addr.ip()];
         let mut name = tls_server_name(registrar, registrar);
-        let wanted = super::super::resolver::Wanted::parse(&account.transport);
-        match self
-            .resolver
-            .resolve_registrar(registrar, account.port, wanted)
-            .await
-        {
-            Ok(target) => {
-                let servers = target.resolution.servers;
+        match targets.get(&target_key(account)) {
+            Some(Ok(target)) => {
+                let servers = &target.resolution.servers;
                 if let Some(server) = servers.iter().find(|s| s.addr == pbx_addr) {
                     name = tls_server_name(&target.host, &server.host);
                 }
@@ -267,51 +329,63 @@ impl SipProxyManager {
                     self.allow_local_targets,
                 ));
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 tracing::warn!(%registrar, "Cannot resolve the registrar of a saved call: {e}")
             }
+            None => {}
         }
         (ips, name)
     }
 }
 
-/// The calls a device's registration takes over, by the transport of its most
-/// recent incoming call: over UDP those on that call's port, if it could be
-/// bound again; over a stream all of them.
-fn claim(
-    device: &DeviceRecord,
-    calls: &mut Vec<Restorable>,
-    sockets: &Sockets,
-) -> Option<Restoring> {
-    let owned = |r: &Restorable| matches!(&r.call.owner, CallOwner::Device(id) if *id == device.id);
-    let latest = calls
+fn target_key(account: &SipAccountConfig) -> (String, u16, String) {
+    (
+        account.effective_registrar().to_string(),
+        account.port,
+        account.transport.clone(),
+    )
+}
+
+fn target_of(
+    targets: &Targets,
+    account: &SipAccountConfig,
+) -> Option<anyhow::Result<RegistrarTarget>> {
+    targets
+        .get(&target_key(account))
+        .map(|t| t.clone().map_err(|e| anyhow::anyhow!(e)))
+}
+
+/// Wait, a while, for a registration to be accepted.
+async fn registered(registration: &Arc<RwLock<ProxyRegistration>>) {
+    let deadline = tokio::time::Instant::now() + REGISTRATION_WAIT;
+    while !registration.read().await.is_registered() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The calls a device's registration takes over: the UDP ones on the port of
+/// its most recent incoming call, if that port could be bound again.
+fn claim(device_id: &str, calls: &mut Vec<Restorable>, sockets: &Sockets) -> Option<Restoring> {
+    let port = calls
         .iter()
-        .filter(|r| owned(r))
-        .max_by_key(|r| r.call.created_at)?;
-    let transport = Transport::parse(&latest.call.transport)?;
-    let port = latest.call.local_addr.port();
-    let socket = if transport == Transport::Udp {
-        let socket = sockets.get(&port)?;
-        if socket.local_addr().ok()?.port() != port {
-            return None;
-        }
-        Some(socket.clone())
-    } else {
-        None
-    };
-    // Other devices' calls on a shared UDP port stay with it.
+        .filter(|r| {
+            r.call.transport == Transport::Udp.param()
+                && matches!(&r.call.owner, CallOwner::Device(id) if id == device_id)
+        })
+        .max_by_key(|r| r.call.created_at)?
+        .call
+        .local_addr
+        .port();
+    let socket = sockets.get(&port)?;
+    if socket.local_addr().ok()?.port() != port {
+        return None;
+    }
     let (mine, others) = std::mem::take(calls).into_iter().partition(|r| {
-        r.call.transport == transport.param()
-            && if transport == Transport::Udp {
-                r.call.local_addr.port() == port
-            } else {
-                owned(r)
-            }
+        r.call.transport == Transport::Udp.param() && r.call.local_addr.port() == port
     });
     *calls = others;
     Some(Restoring {
-        transport,
-        socket,
+        socket: socket.clone(),
         calls: mine,
     })
 }

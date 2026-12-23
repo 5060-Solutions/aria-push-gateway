@@ -114,6 +114,28 @@ impl Database {
         Ok(Self { pool })
     }
 
+    /// Take the database for this process until the returned file is
+    /// dropped. A second gateway on it would restore, and act on, the same
+    /// calls and registrations.
+    pub fn lock_exclusive(url: &str) -> anyhow::Result<Option<std::fs::File>> {
+        let options = SqliteConnectOptions::from_str(url)?;
+        let database = options.get_filename();
+        if database.as_os_str() == ":memory:" {
+            return Ok(None);
+        }
+        let mut path = database.as_os_str().to_owned();
+        path.push(".lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| anyhow::anyhow!("cannot open the database lock {path:?}: {e}"))?;
+        file.try_lock()
+            .map_err(|e| anyhow::anyhow!("another gateway is using {database:?}: {e}"))?;
+        Ok(Some(file))
+    }
+
     /// A private in-memory database (single connection, so it isn't lost).
     #[cfg(test)]
     pub async fn connect_in_memory() -> anyhow::Result<Self> {
