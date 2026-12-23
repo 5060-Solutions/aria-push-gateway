@@ -53,15 +53,29 @@ pub struct SavedCall {
     pub relayed: bool,
     /// The call is over and a BYE with this CSeq is owed to the PBX. Such a
     /// record keeps no session.
-    pub owed_bye: Option<u32>,
+    pub owed_bye: Option<OwedBye>,
+    /// The name the PBX's certificate was checked against on the connection
+    /// the call was set up on (TLS), used for every later one.
+    pub tls_name: Option<String>,
 }
 
 /// A recently ended call, as `/status` reports it.
+/// A BYE not yet done with.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct OwedBye {
+    pub cseq: u32,
+    /// When the call was hung up.
+    pub since: chrono::DateTime<chrono::Utc>,
+}
+
 impl SavedCall {
     /// This call, over but for a BYE with `cseq`: what is kept of it names
     /// the dialog and no session.
     pub fn owing_bye(mut self, cseq: u32) -> Self {
-        self.owed_bye = Some(cseq);
+        self.owed_bye = Some(OwedBye {
+            cseq,
+            since: chrono::Utc::now(),
+        });
         self.local_cseq = cseq;
         self.local_sdp.clear();
         self.offered_sdp = None;

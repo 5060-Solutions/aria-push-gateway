@@ -315,6 +315,9 @@ pub struct Flow {
     /// The one peer of a flow that carries a single restored call, and the
     /// name its certificate is checked against.
     home: std::sync::OnceLock<(SocketAddr, String)>,
+    /// The name each peer's certificate was checked against when this flow
+    /// connected to it.
+    names: Mutex<std::collections::HashMap<SocketAddr, String>>,
     /// One connect at a time.
     connecting: tokio::sync::Mutex<()>,
     transport: Transport,
@@ -352,6 +355,7 @@ impl Flow {
             conn: Mutex::new(None),
             next_generation: AtomicU64::new(1),
             home: std::sync::OnceLock::new(),
+            names: Mutex::default(),
             connecting: Default::default(),
             inbound_tx,
             inbound_rx: tokio::sync::Mutex::new(inbound_rx),
@@ -430,6 +434,10 @@ impl Flow {
         }
         self.lock().take();
         let (io, local) = self.open(peer, server_name).await?;
+        self.names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(peer, server_name.to_string());
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
         let (read, write) = tokio::io::split(io);
@@ -456,6 +464,12 @@ impl Flow {
         });
         tracing::info!(transport = ?self.transport, %peer, %local, "SIP flow connected");
         Ok(())
+    }
+
+    /// The name checked when this flow last connected to `peer`.
+    pub fn name_of(&self, peer: SocketAddr) -> Option<String> {
+        let names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        names.get(&peer).cloned()
     }
 
     /// Make `peer` this flow's one peer: a send to it connects first when

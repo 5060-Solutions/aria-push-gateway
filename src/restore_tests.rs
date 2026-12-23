@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,12 +18,13 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::call_store::{CallStore, SavedCall};
 use crate::db::{Database, DeviceRecord};
-use crate::handoff::{CallOwner, HandoffManager, RESTORE_CSEQ_JUMP};
+use crate::handoff::{ByeTiming, CallOwner, HandoffManager, RESTORE_CSEQ_JUMP};
 use crate::push::mock::MockFcm;
 use crate::push::PushManager;
 use crate::sip::message;
 use crate::sip::pbx_sim::TestCa;
 use crate::sip::proxy::{OriginateOptions, SipProxyManager};
+use crate::sip::resolver::{SrvRecord, SrvResolver, StaticDns};
 use crate::sip::transport::{frame, Frame, TlsClient};
 
 const DEVICE: &str = "dev-1";
@@ -185,6 +187,10 @@ struct Options {
     /// How long before an `unknown` is asked about again; `None` keeps the
     /// production value.
     confirm: Option<Duration>,
+    /// The DNS the gateway sees, and its fallback registrar.
+    dns: Option<(StaticDns, Option<String>)>,
+    /// Shorter timers for an owed BYE.
+    bye: Option<ByeTiming>,
 }
 
 impl Default for Options {
@@ -195,6 +201,8 @@ impl Default for Options {
             ca: None,
             notify: Duration::from_secs(30),
             confirm: Some(Duration::from_millis(300)),
+            dns: None,
+            bye: None,
         }
     }
 }
@@ -237,8 +245,16 @@ impl Gateway {
                 if let Some(delay) = options.confirm {
                     handoff = handoff.with_confirm_delay(delay);
                 }
+                if let Some(timing) = options.bye {
+                    handoff = handoff.with_bye_timing(timing);
+                }
                 let handoff = Arc::new(handoff);
                 let mut proxy = SipProxyManager::new();
+                if let Some((table, fallback)) = options.dns {
+                    proxy = proxy.with_resolver(
+                        SrvResolver::with_static(table).with_fallback_registrar(fallback),
+                    );
+                }
                 if let Some(ca) = options.ca {
                     proxy = proxy.with_tls(TlsClient::trusting_only(ca.as_bytes()).unwrap());
                 }
@@ -935,6 +951,8 @@ struct Node {
     /// Leave REGISTERs for the test to answer.
     hold_registers: bool,
     registers: usize,
+    /// While false, connections are closed as soon as they are taken.
+    open: Arc<AtomicBool>,
 }
 
 trait Io: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
@@ -948,14 +966,27 @@ impl Node {
     /// A node that takes `delay` over each new connection's handshake.
     async fn start_slow(tls: Option<tokio_rustls::TlsAcceptor>, delay: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::listen(listener, tls, delay)
+    }
+
+    fn listen(
+        listener: TcpListener,
+        tls: Option<tokio_rustls::TlsAcceptor>,
+        delay: Duration,
+    ) -> Self {
         let addr = listener.local_addr().unwrap();
         let (events_tx, events) = mpsc::unbounded_channel();
         let transport = if tls.is_some() { "tls" } else { "tcp" };
+        let open = Arc::new(AtomicBool::new(true));
+        let taking = open.clone();
         tokio::spawn(async move {
             let mut id = 0;
             while let Ok((stream, from)) = listener.accept().await {
                 id += 1;
                 let (events, tls) = (events_tx.clone(), tls.clone());
+                if !taking.load(Ordering::SeqCst) {
+                    continue;
+                }
                 tokio::spawn(async move {
                     tokio::time::sleep(delay).await;
                     Self::serve(id, stream, from, tls, events).await;
@@ -972,6 +1003,7 @@ impl Node {
             transport,
             hold_registers: false,
             registers: 0,
+            open,
         }
     }
 
@@ -1951,22 +1983,15 @@ async fn a_call_is_over_only_when_said_unknown_twice_five_seconds_apart() {
 }
 
 #[tokio::test]
-async fn anything_between_two_unknowns_starts_over() {
-    // What comes between: (status, header), or silence.
-    for between in [
-        Some((200, Some("known"))),
-        Some((200, None)),
-        Some((500, None)),
-        None,
-    ] {
+async fn an_answer_between_two_unknowns_starts_over() {
+    for between in [(200, Some("known")), (200, None), (500, None)] {
         for said in [(200, Some("unknown")), (481, None)] {
             let (_db, mut pbx, _fcm, gateway, call, check, from) =
                 first_check(Some(Duration::from_millis(300))).await;
             pbx.send(from, &verdict(&check, said.0, said.1)).await;
             let (second, from) = next_check(&mut pbx, cseq(&check)).await;
-            if let Some((status, dialog)) = between {
-                pbx.send(from, &verdict(&second, status, dialog)).await;
-            }
+            pbx.send(from, &verdict(&second, between.0, between.1))
+                .await;
             let (third, from) = next_check(&mut pbx, cseq(&second)).await;
             pbx.send(from, &verdict(&third, said.0, said.1)).await;
             let (fourth, from) = next_check(&mut pbx, cseq(&third)).await;
@@ -1980,6 +2005,35 @@ async fn anything_between_two_unknowns_starts_over() {
             gateway.kill().await;
         }
     }
+}
+
+#[tokio::test]
+async fn silence_between_two_unknowns_does_not_count() {
+    let (_db, mut pbx, _fcm, gateway, call, check, from) =
+        first_check(Some(Duration::from_millis(300))).await;
+    pbx.send(from, &verdict(&check, 200, Some("unknown"))).await;
+    let (second, _) = next_check(&mut pbx, cseq(&check)).await;
+    let (third, from) = next_check(&mut pbx, cseq(&second)).await;
+    pbx.send(from, &verdict(&third, 200, Some("unknown"))).await;
+    gateway.wait_status(&call.token, "ended").await;
+    gateway.kill().await;
+}
+
+#[tokio::test]
+async fn a_lost_connection_keeps_the_count_of_unknown_answers() {
+    let ([mut node], ca) = tls_nodes().await;
+    let db = stream_db(&node).await;
+    let fcm = MockFcm::start().await;
+    let gateway = Gateway::start_opts(db.url(), &fcm, trusting(&ca)).await;
+    let call = stream_outgoing(&mut node, &gateway).await;
+    gateway.kill().await;
+    let gateway = Gateway::start_opts(db.url(), &fcm, trusting(&ca)).await;
+    node.answer_check(&call, "unknown").await;
+    let second = node.next("OPTIONS ").await;
+    node.close(second.conn);
+    node.answer_check(&call, "unknown").await;
+    gateway.wait_status(&call.token, "ended").await;
+    gateway.kill().await;
 }
 
 /// A call held by the other node is reached by the dialog's route set.
@@ -2040,6 +2094,319 @@ async fn a_hangup_dropped_after_its_first_step_still_sends_the_bye() {
         .await;
     let (bye, from) = pbx.next("BYE ").await;
     pbx.answer(&bye, from, 200).await;
+    wait_no_rows(&db).await;
+    gateway.kill().await;
+}
+
+/// A TLS node reached as `sip.test` through SRV, whose certificate names only
+/// the node: nothing but the host connected to verifies.
+async fn named_node() -> (Node, String, StaticDns) {
+    crate::sip::transport::install_default_crypto_provider();
+    let ca = TestCa::new("named");
+    let node = Node::start(Some(ca.acceptor(&["node1.sip.test"]))).await;
+    let mut dns = StaticDns::default();
+    dns.srv.insert(
+        "_sips._tcp.sip.test".into(),
+        vec![SrvRecord {
+            priority: 10,
+            weight: 50,
+            port: node.addr.port(),
+            target: "node1.sip.test".into(),
+        }],
+    );
+    dns.hosts
+        .insert("node1.sip.test".into(), vec![node.addr.ip()]);
+    (node, ca.pem(), dns)
+}
+
+/// A device of the company `company.test`, registering at `sip.test`: named
+/// as its registrar, or (`fallback`) because its own domain has no records.
+fn company_device(fallback: bool) -> DeviceRecord {
+    let mut device = device(([127, 0, 0, 1], 5061).into(), "tls");
+    device.sip_domain = "company.test".into();
+    device.sip_registrar = (!fallback).then(|| "sip.test".into());
+    device
+}
+
+fn resolving(ca: &str, dns: &StaticDns, fallback: bool) -> Options {
+    Options {
+        dns: Some((dns.clone(), fallback.then(|| "sip.test".into()))),
+        ..trusting(ca)
+    }
+}
+
+/// DNS with nothing in it: only what a call saved can reach its node.
+fn no_dns(ca: &str) -> Options {
+    Options {
+        dns: Some((StaticDns::default(), None)),
+        ..trusting(ca)
+    }
+}
+
+async fn company_db(fallback: bool) -> DbFile {
+    let db = DbFile::new();
+    db.open()
+        .await
+        .upsert_device(&company_device(fallback))
+        .await
+        .unwrap();
+    db
+}
+
+async fn company_outgoing(node: &mut Node, gateway: &Gateway, fallback: bool) -> Leg {
+    let account = company_device(fallback).sip_config();
+    let (proxy, handoff) = (gateway.proxy.clone(), gateway.handoff.clone());
+    let placing = gateway.runtime.spawn(async move {
+        proxy
+            .originate_call(
+                "sip:2000@company.test",
+                APP_SDP,
+                &account,
+                USER,
+                OriginateOptions::default(),
+                handoff,
+            )
+            .await
+            .unwrap()
+    });
+    let invite = node.next("INVITE ").await;
+    node.reply(&invite, node.ok(&invite.text));
+    node.next("ACK ").await;
+    let (token, _) = placing.await.unwrap();
+    Leg {
+        token,
+        call_id: header(&invite.text, "Call-ID"),
+        pbx_end: format!("{};tag=pbxtag", header(&invite.text, "To")),
+        gateway_end: header(&invite.text, "From"),
+    }
+}
+
+async fn answer_bye(node: &mut Node) -> Sent {
+    let bye = node.next("BYE ").await;
+    node.reply(&bye, verdict(&bye.text, 200, None));
+    bye
+}
+
+#[tokio::test]
+async fn a_bye_on_a_new_connection_checks_the_host_that_was_connected_to() {
+    for fallback in [false, true] {
+        let (mut node, ca, dns) = named_node().await;
+        let db = company_db(fallback).await;
+        let fcm = MockFcm::start().await;
+        let gateway = Gateway::start_opts(db.url(), &fcm, resolving(&ca, &dns, fallback)).await;
+        let call = company_outgoing(&mut node, &gateway, fallback).await;
+        let conn = node.legs[&call.call_id];
+        node.close(conn);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        gateway.hangup(&call.token).await;
+        assert_ne!(answer_bye(&mut node).await.conn, conn);
+        wait_no_rows(&db).await;
+        gateway.kill().await;
+    }
+}
+
+#[tokio::test]
+async fn restored_calls_check_the_host_that_was_connected_to() {
+    for fallback in [false, true] {
+        for incoming in [false, true] {
+            let (mut node, ca, dns) = named_node().await;
+            let db = company_db(fallback).await;
+            let mut fcm = MockFcm::start().await;
+            let gateway = Gateway::start_opts(db.url(), &fcm, resolving(&ca, &dns, fallback)).await;
+            let call = if incoming {
+                stream_incoming(&mut node, &mut fcm, &gateway, "named").await
+            } else {
+                company_outgoing(&mut node, &gateway, fallback).await
+            };
+            gateway.kill().await;
+
+            let gateway = Gateway::start_opts(db.url(), &fcm, no_dns(&ca)).await;
+            node.answer_check(&call, "known").await;
+            gateway.hangup(&call.token).await;
+            answer_bye(&mut node).await;
+            wait_no_rows(&db).await;
+            gateway.kill().await;
+        }
+    }
+}
+
+/// The BYE of a crossed cancel has its own path to a new connection.
+#[tokio::test]
+async fn a_crossed_cancels_bye_checks_the_host_that_was_connected_to() {
+    let (mut node, ca, dns) = named_node().await;
+    let db = company_db(true).await;
+    let fcm = MockFcm::start().await;
+    let gateway = Gateway::start_opts(db.url(), &fcm, resolving(&ca, &dns, true)).await;
+    let account = company_device(true).sip_config();
+    let (proxy, handoff) = (gateway.proxy.clone(), gateway.handoff.clone());
+    let placing = gateway.runtime.spawn(async move {
+        let options = OriginateOptions {
+            client_ref: Some("r1"),
+            ..OriginateOptions::default()
+        };
+        proxy
+            .originate_call(
+                "sip:2000@company.test",
+                APP_SDP,
+                &account,
+                USER,
+                options,
+                handoff,
+            )
+            .await
+            .is_err()
+    });
+    let invite = node.next("INVITE ").await;
+    node.reply(&invite, verdict(&invite.text, 180, None));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(gateway.proxy.cancel_outgoing_call(USER, "r1"));
+    node.next("CANCEL ").await;
+    node.reply(&invite, node.ok(&invite.text));
+    let first = node.next("BYE ").await;
+    node.close(first.conn);
+    assert_ne!(answer_bye(&mut node).await.conn, first.conn);
+    assert!(placing.await.unwrap());
+    wait_no_rows(&db).await;
+    gateway.kill().await;
+}
+
+fn bye_timing(ca: &str, window: u64, give_up: u64) -> Options {
+    Options {
+        bye: Some(ByeTiming {
+            window: Duration::from_millis(window),
+            retry: Duration::from_millis(300),
+            give_up: Duration::from_millis(give_up),
+        }),
+        ..trusting(ca)
+    }
+}
+
+/// A restored call whose PBX now closes every connection, until
+/// `node.open` is set.
+struct Refusing {
+    db: DbFile,
+    fcm: MockFcm,
+    ca: String,
+    node: Node,
+    call: Leg,
+}
+
+async fn refusing() -> Refusing {
+    let ([mut node], ca) = tls_nodes().await;
+    let db = stream_db(&node).await;
+    let fcm = MockFcm::start().await;
+    let gateway = Gateway::start_opts(db.url(), &fcm, trusting(&ca)).await;
+    let call = stream_outgoing(&mut node, &gateway).await;
+    gateway.kill().await;
+    node.open.store(false, Ordering::SeqCst);
+    Refusing {
+        db,
+        fcm,
+        ca,
+        node,
+        call,
+    }
+}
+
+impl Refusing {
+    async fn start(&self, window: u64, give_up: u64) -> Gateway {
+        let options = bye_timing(&self.ca, window, give_up);
+        Gateway::start_opts(self.db.url(), &self.fcm, options).await
+    }
+
+    async fn takes_the_bye_now(&mut self) {
+        self.node.open.store(true, Ordering::SeqCst);
+        answer_bye(&mut self.node).await;
+        wait_no_rows(&self.db).await;
+    }
+}
+
+#[tokio::test]
+async fn a_bye_no_connection_took_is_retried_slowly() {
+    let mut r = refusing().await;
+    let gateway = r.start(500, 60_000).await;
+    gateway.hangup(&r.call.token).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(rows(&r.db).await.len(), 1, "the BYE is still owed");
+    r.takes_the_bye_now().await;
+    gateway.kill().await;
+}
+
+#[tokio::test]
+async fn a_bye_no_connection_took_outlives_a_restart() {
+    let mut r = refusing().await;
+    let gateway = r.start(500, 60_000).await;
+    gateway.hangup(&r.call.token).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    gateway.kill().await;
+    let gateway = r.start(500, 60_000).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(rows(&r.db).await.len(), 1);
+    r.takes_the_bye_now().await;
+    gateway.kill().await;
+}
+
+#[tokio::test]
+async fn a_bye_no_connection_takes_is_given_up_in_the_end() {
+    let r = refusing().await;
+    let gateway = r.start(300, 2_000).await;
+    let began = std::time::Instant::now();
+    gateway.hangup(&r.call.token).await;
+    wait_no_rows(&r.db).await;
+    assert!(
+        began.elapsed() >= Duration::from_millis(2000),
+        "{:?}",
+        began.elapsed()
+    );
+    gateway.kill().await;
+}
+
+/// The limit counts from the hang-up, not from the last start.
+#[tokio::test]
+async fn the_limit_for_an_owed_bye_counts_across_restarts() {
+    let r = refusing().await;
+    let gateway = r.start(300, 4_000).await;
+    gateway.hangup(&r.call.token).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    gateway.kill().await;
+    tokio::time::sleep(Duration::from_millis(4000)).await;
+    assert_eq!(rows(&r.db).await.len(), 1);
+    let gateway = r.start(300, 4_000).await;
+    let began = std::time::Instant::now();
+    wait_no_rows(&r.db).await;
+    assert!(
+        began.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        began.elapsed()
+    );
+    gateway.kill().await;
+}
+
+#[tokio::test]
+async fn a_bye_sent_and_not_answered_is_given_up_after_the_window() {
+    let ([mut node], ca) = tls_nodes().await;
+    let db = stream_db(&node).await;
+    let fcm = MockFcm::start().await;
+    let gateway = Gateway::start_opts(db.url(), &fcm, bye_timing(&ca, 700, 60_000)).await;
+    let call = stream_outgoing(&mut node, &gateway).await;
+    gateway.hangup(&call.token).await;
+    node.next("BYE ").await;
+    wait_no_rows(&db).await;
+    gateway.kill().await;
+}
+
+/// Once a connection has taken it, no slow retries follow.
+#[tokio::test]
+async fn a_bye_sent_before_the_connection_was_lost_is_given_up_after_the_window() {
+    let ([mut node], ca) = tls_nodes().await;
+    let db = stream_db(&node).await;
+    let fcm = MockFcm::start().await;
+    let gateway = Gateway::start_opts(db.url(), &fcm, bye_timing(&ca, 1_500, 60_000)).await;
+    let call = stream_outgoing(&mut node, &gateway).await;
+    gateway.hangup(&call.token).await;
+    let bye = node.next("BYE ").await;
+    node.open.store(false, Ordering::SeqCst);
+    node.close(bye.conn);
     wait_no_rows(&db).await;
     gateway.kill().await;
 }

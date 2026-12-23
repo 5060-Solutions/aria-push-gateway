@@ -26,10 +26,9 @@ use super::message;
 use super::proxy::{InviteSlot, OriginateRefusal, SipAccountConfig, SipProxyManager};
 use super::transaction::{T1, T2, TIMEOUT};
 use super::trust::SourcePolicy;
-use crate::call_store::SavedCall;
+use crate::call_store::{OwedBye, SavedCall};
 use crate::handoff::CallOwner;
 use crate::handoff::{build_in_dialog_request, Dialog, HandoffManager};
-use crate::sip::transport::tls_server_name;
 
 /// How long an outgoing call may ring before the gateway cancels it.
 pub const RING_TIMEOUT: Duration = Duration::from_secs(30);
@@ -381,22 +380,21 @@ impl OutgoingInvite {
                         report(&mut result, Err(OriginateRefusal::Cancelled.into()));
                         let owed = self.owed_bye(&dialog, cseq + 1);
                         self.handoff.owe_bye(owed.clone()).await;
-                        if self.bye_unwanted_answer(&bye, &ack).await {
-                            self.handoff.bye_settled(&self.call_id);
-                        } else {
+                        match self.bye_unwanted_answer(&bye, &ack).await {
+                            Ok(()) => self.handoff.bye_settled(&self.call_id),
                             // The connection failed: go on as for any BYE.
-                            let reader = self.handoff.read_responses(self.socket.clone());
-                            let name = tls_server_name(&self.account.domain, &self.account.domain);
-                            self.handoff
-                                .deliver_bye(
-                                    owed,
-                                    cseq + 1,
-                                    self.socket.clone(),
-                                    self.local_addr,
-                                    name,
-                                )
-                                .await;
-                            reader.abort();
+                            Err(answer_by) => {
+                                let reader = self.handoff.read_responses(self.socket.clone());
+                                self.handoff
+                                    .deliver_bye(
+                                        owed,
+                                        self.socket.clone(),
+                                        self.local_addr,
+                                        answer_by,
+                                    )
+                                    .await;
+                                reader.abort();
+                            }
                         }
                         return;
                     }
@@ -547,22 +545,29 @@ impl OutgoingInvite {
             transfer_pending: false,
             transfer: Default::default(),
             relayed: false,
-            owed_bye: Some(cseq),
+            owed_bye: Some(OwedBye {
+                cseq,
+                since: chrono::Utc::now(),
+            }),
+            tls_name: self.socket.flow().and_then(|f| f.name_of(self.server_addr)),
         }
     }
 
     /// End a call answered after we wanted it cancelled: send `bye` and
     /// retransmit it until answered (Timers E/F), re-ACKing any retransmitted
     /// 2xx meanwhile.
-    /// Returns whether that BYE is done with: false when it cannot be sent.
-    async fn bye_unwanted_answer(&self, bye: &str, ack: &str) -> bool {
+    /// When the BYE cannot be sent, fails with how long an answer to it is
+    /// still waited for, if it went out before.
+    async fn bye_unwanted_answer(&self, bye: &str, ack: &str) -> Result<(), Option<Instant>> {
         let deadline = Instant::now() + TIMEOUT;
         let mut interval = T1;
         let mut buf = vec![0u8; 65535];
+        let mut answer_by = None;
         loop {
             if self.send(bye).await.is_err() {
-                return false;
+                return Err(answer_by);
             }
+            answer_by = Some(deadline);
             let retx_at = (Instant::now() + interval).min(deadline);
             while let Ok(Ok((len, from))) =
                 tokio::time::timeout_at(retx_at, self.socket.recv_from(&mut buf)).await
@@ -575,7 +580,7 @@ impl OutgoingInvite {
                 };
                 let status = message::parse_status_code(text);
                 match message::extract_cseq_method(text).as_deref() {
-                    Some("BYE") if status.is_some_and(|s| s >= 200) => return true,
+                    Some("BYE") if status.is_some_and(|s| s >= 200) => return Ok(()),
                     Some("INVITE") if status.is_some_and(|s| (200..300).contains(&s)) => {
                         let _ = self.send(ack).await;
                     }
@@ -584,7 +589,7 @@ impl OutgoingInvite {
             }
             if Instant::now() >= deadline {
                 tracing::warn!(call_id = %self.call_id, "No response to BYE for a cancelled call");
-                return true;
+                return Ok(());
             }
             interval = (interval * 2).min(T2);
         }

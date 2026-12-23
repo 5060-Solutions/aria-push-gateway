@@ -24,7 +24,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{oneshot, RwLock};
 
-use crate::call_store::{CallStore, SavedCall, SavedEnded, ENDED_RETENTION_SECS};
+use crate::call_store::{CallStore, OwedBye, SavedCall, SavedEnded, ENDED_RETENTION_SECS};
 
 use crate::push::IncomingCallExtras;
 use crate::sip::digest::{challenge_is_stale, DigestAuth, MAX_STALE_RETRIES};
@@ -151,6 +151,8 @@ pub struct ActiveCall {
     /// The app's handle for this call.
     token: String,
     created_at: chrono::DateTime<chrono::Utc>,
+    /// The name the PBX's certificate was checked against (TLS).
+    tls_name: Option<String>,
     /// The SIP account and local address, as saved for a restart.
     sip_username: String,
     sip_domain: String,
@@ -215,6 +217,7 @@ impl ActiveCall {
         rtp_relay: Option<Arc<RtpRelay>>,
     ) -> Self {
         Self {
+            tls_name: socket.flow().and_then(|f| f.name_of(pbx_addr)),
             owner: identity.owner,
             token: identity.token,
             created_at: chrono::Utc::now(),
@@ -288,6 +291,7 @@ impl ActiveCall {
             transfer: self.transfer_track().clone(),
             relayed: self.rtp_relay.is_some(),
             owed_bye: None,
+            tls_name: self.tls_name.clone(),
         }
     }
 
@@ -1203,6 +1207,28 @@ pub fn parse_refer_notify(notify: &str) -> Option<ReferNotify> {
 const REFER_NOTIFY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Manages pending call handoffs and active calls.
+/// The timers of a BYE the gateway owes the PBX.
+#[derive(Clone, Copy)]
+pub struct ByeTiming {
+    /// How long it is pressed for, and how long a sent one waits for its
+    /// answer (64·T1).
+    pub window: Duration,
+    /// How often one no connection took is tried again after that.
+    pub retry: Duration,
+    /// How long after the hang-up it is given up.
+    pub give_up: Duration,
+}
+
+impl Default for ByeTiming {
+    fn default() -> Self {
+        Self {
+            window: transaction::TIMEOUT,
+            retry: Duration::from_secs(60),
+            give_up: Duration::from_secs(600),
+        }
+    }
+}
+
 pub struct HandoffManager {
     pending: Arc<RwLock<HashMap<String, PendingCall>>>,
     /// Active calls keyed by SIP Call-ID (for mid-dialog routing).
@@ -1230,6 +1256,7 @@ pub struct HandoffManager {
     recheck_interval: Duration,
     /// How long after a disowned check the PBX is asked again.
     confirm_delay: Duration,
+    bye_timing: ByeTiming,
 }
 
 /// Why accepting a call failed.
@@ -1389,6 +1416,7 @@ impl HandoffManager {
             probe_timeout: transaction::TIMEOUT,
             recheck_interval: RECHECK_INTERVAL,
             confirm_delay: CONFIRM_DELAY,
+            bye_timing: ByeTiming::default(),
         }
     }
 
@@ -1418,6 +1446,12 @@ impl HandoffManager {
     #[cfg(test)]
     pub fn with_confirm_delay(mut self, delay: Duration) -> Self {
         self.confirm_delay = delay;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_bye_timing(mut self, timing: ByeTiming) -> Self {
+        self.bye_timing = timing;
         self
     }
 
@@ -2392,13 +2426,9 @@ impl HandoffManager {
         self.record_ended(None, tokens, info).await;
         self.flush_soon(call_id).await;
 
-        let (socket, local_addr, tls_name) = {
+        let (socket, local_addr) = {
             let reg = call.proxy_reg.read().await;
-            (
-                reg.socket.clone(),
-                reg.local_addr,
-                reg.tls_name_for(call.pbx_addr),
-            )
+            (reg.socket.clone(), reg.local_addr)
         };
         tracing::info!(call_id = %call_id, "Sending BYE to PBX");
         let this = Arc::clone(self);
@@ -2406,8 +2436,7 @@ impl HandoffManager {
             // The call is held until the BYE is done with: its receive loop
             // lasts as long as it does.
             let _call = call;
-            this.deliver_bye(owed, cseq, socket, local_addr, tls_name)
-                .await;
+            this.deliver_bye(owed, socket, local_addr, None).await;
         });
         Ok(())
     }
@@ -2439,31 +2468,40 @@ impl HandoffManager {
         }
     }
 
-    /// Send the BYE owed by `owed` until it is answered or 64·T1 passes, on a
-    /// new connection if the one given cannot carry it.
+    /// Send the BYE owed by `owed`, on a new connection if the one given
+    /// cannot carry it. One a connection took waits 64·T1 for its answer
+    /// (`answer_by`, if it already went out). One none took is pressed for
+    /// as long, then tried now and then until [`ByeTiming::give_up`] after
+    /// the hang-up.
     pub async fn deliver_bye(
         &self,
         owed: SavedCall,
-        cseq: u32,
         mut socket: Arc<crate::sip::transport::SipSocket>,
         local_addr: SocketAddr,
-        tls_name: String,
+        mut answer_by: Option<tokio::time::Instant>,
     ) {
+        let Some(OwedBye { cseq, since }) = owed.owed_bye else {
+            return;
+        };
+        let timing = self.bye_timing;
         let dest = owed.pbx_addr;
-        let deadline = tokio::time::Instant::now() + transaction::TIMEOUT;
+        // A UDP or TCP connection checks no name.
+        let tls_name = owed.tls_name.clone().unwrap_or_default();
+        let pressed_until = tokio::time::Instant::now() + timing.window;
         let mut backoff = SIP_T1;
         let mut reader = None;
         loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                tracing::warn!(call_id = %owed.call_id, "Our BYE could not be sent");
-                break;
-            }
             let connected = match socket.flow() {
                 Some(flow) => flow.connect_home().await,
                 None => Ok(()),
             };
             if connected.is_ok() {
+                let now = tokio::time::Instant::now();
+                let until = answer_by.unwrap_or(if now < pressed_until {
+                    pressed_until
+                } else {
+                    now + timing.window
+                });
                 let local_addr = socket
                     .flow()
                     .and_then(|f| f.local_addr())
@@ -2471,8 +2509,10 @@ impl HandoffManager {
                 let branch = message::generate_branch();
                 let bye =
                     build_in_dialog_request("BYE", &owed.dialog, cseq, local_addr, &branch, "");
+                let mut sent = false;
+                let left = until.saturating_duration_since(now);
                 match self
-                    .transaction(&socket, dest, &bye, &branch, remaining, &mut false)
+                    .transaction(&socket, dest, &bye, &branch, left, &mut sent)
                     .await
                 {
                     Ok(_) => break,
@@ -2484,6 +2524,11 @@ impl HandoffManager {
                         tracing::debug!(call_id = %owed.call_id, "Failed to send our BYE: {e}");
                     }
                 }
+                if sent {
+                    answer_by = Some(until);
+                }
+            } else {
+                tracing::debug!(call_id = %owed.call_id, "Cannot connect to send our BYE");
             }
             // A registration's connection is never pointed elsewhere, and a
             // call's own that closed does not reconnect: use a new one.
@@ -2493,8 +2538,22 @@ impl HandoffManager {
                 ));
                 reader = Some(self.read_responses(socket.clone()));
             }
-            tokio::time::sleep(backoff.min(remaining)).await;
-            backoff = (backoff * 2).min(SIP_T2);
+            let now = tokio::time::Instant::now();
+            let end = answer_by.unwrap_or(pressed_until);
+            let wait = if now < end {
+                let wait = backoff.min(end - now);
+                backoff = (backoff * 2).min(SIP_T2);
+                wait
+            } else if answer_by.is_some() {
+                tracing::warn!(call_id = %owed.call_id, "No response to our BYE");
+                break;
+            } else if (chrono::Utc::now() - since).to_std().unwrap_or_default() >= timing.give_up {
+                tracing::warn!(call_id = %owed.call_id, "Our BYE could not be sent — giving up");
+                break;
+            } else {
+                timing.retry
+            };
+            tokio::time::sleep(wait).await;
         }
         if let Some(reader) = reader {
             reader.abort();
@@ -3399,6 +3458,7 @@ impl HandoffManager {
             None,
         );
         call.created_at = saved.created_at;
+        call.tls_name = saved.tls_name;
         call.follows_registration = follows_registration;
         // The offered description, if any: the phone has moved to it, and
         // the PBX may have accepted it.
@@ -3471,14 +3531,13 @@ impl HandoffManager {
         // resets it: a PBX that takes a connection and closes it is not asked
         // in a tight loop.
         let mut backoff = SIP_T1;
-        // Whether the last check was disowned (`unknown`, or 481). Anything
-        // else in between, silence included, starts over.
+        // Whether a check was disowned (`unknown`, or 481) and no other answer
+        // has come since. Silence and lost connections do not count.
         let mut disowned = false;
         loop {
-            let was_disowned = std::mem::take(&mut disowned);
             let (wait, unsent) = match self.check_dialog(&call_id).await {
                 Check::Over => return,
-                Check::Disowned if was_disowned => {
+                Check::Disowned if disowned => {
                     tracing::info!(call_id = %call_id, "Restored call is over at the PBX");
                     if let Err(e) = self
                         .end_call(&call_id, Some("bye_from_remote"), false)
@@ -3496,9 +3555,12 @@ impl HandoffManager {
                     continue;
                 }
                 Check::Answered => {
+                    disowned = false;
                     backoff = SIP_T1;
                     (self.recheck_interval, false)
                 }
+                // The second answer is still to be had.
+                Check::Silent if disowned => (self.confirm_delay, false),
                 Check::Silent => (self.recheck_interval, false),
                 Check::Unsent => (backoff.min(self.recheck_interval), true),
             };

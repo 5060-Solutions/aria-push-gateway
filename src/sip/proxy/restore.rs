@@ -23,7 +23,7 @@ use crate::handoff::{CallOwner, HandoffManager};
 use crate::push::PushManager;
 use crate::sip::message;
 use crate::sip::resolver::RegistrarTarget;
-use crate::sip::transport::{tls_server_name, SipSocket, Transport};
+use crate::sip::transport::{SipSocket, Transport};
 use crate::sip::trust::SourcePolicy;
 
 /// A call saved longer ago than this is not brought back.
@@ -103,10 +103,9 @@ impl SipProxyManager {
         let (mut calls, owed) = load_calls(db).await;
         // Reserved before any registration binds a port of its own.
         let sockets = reserve_sockets(&calls).await;
-        let accounts = owed.iter().filter_map(|(_, account)| account.clone());
-        let targets = self.resolve_all(&devices, &calls, accounts).await;
+        let targets = self.resolve_all(&devices, &calls).await;
         let mut installed = Vec::new();
-        self.send_owed(owed, &targets, &handoff).await;
+        self.send_owed(owed, &handoff).await;
 
         for device in devices {
             // Register push token so incoming calls can send notifications
@@ -158,19 +157,13 @@ impl SipProxyManager {
 
     /// Resolve every registrar the devices and calls need, all at once, so a
     /// slow lookup holds startup back once and not once per device.
-    async fn resolve_all(
-        &self,
-        devices: &[DeviceRecord],
-        calls: &[Restorable],
-        others: impl Iterator<Item = SipAccountConfig>,
-    ) -> Targets {
+    async fn resolve_all(&self, devices: &[DeviceRecord], calls: &[Restorable]) -> Targets {
         let mut lookups = tokio::task::JoinSet::new();
         let mut asked = std::collections::HashSet::new();
         let accounts = devices
             .iter()
             .map(DeviceRecord::sip_config)
-            .chain(calls.iter().map(|r| r.account.clone()))
-            .chain(others);
+            .chain(calls.iter().map(|r| r.account.clone()));
         for account in accounts {
             let key = target_key(&account);
             if !asked.insert(key.clone()) {
@@ -191,15 +184,8 @@ impl SipProxyManager {
 
     /// Send the BYEs still owed for calls that are over. Such a call is never
     /// made active again.
-    async fn send_owed(&self, owed: Vec<Owed>, targets: &Targets, handoff: &Arc<HandoffManager>) {
-        for (call, account) in owed {
-            let Some(cseq) = call.owed_bye else {
-                continue;
-            };
-            let name = match &account {
-                Some(account) => self.call_peers(account, call.pbx_addr, targets).1,
-                None => tls_server_name(&call.sip_domain, &call.sip_domain),
-            };
+    async fn send_owed(&self, owed: Vec<SavedCall>, handoff: &Arc<HandoffManager>) {
+        for call in owed {
             let Some(transport) = Transport::parse(&call.transport) else {
                 tracing::warn!(call_id = %call.call_id, "Saved call has an unknown transport");
                 continue;
@@ -213,7 +199,7 @@ impl SipProxyManager {
             };
             let mut local_addr = call.local_addr;
             if let Some(flow) = socket.flow() {
-                flow.set_home(call.pbx_addr, name.clone());
+                flow.set_home(call.pbx_addr, call.tls_name.clone().unwrap_or_default());
             } else if let Ok(port) = socket.local_addr().map(|a| a.port()) {
                 if let Some(ip) = Self::local_ip_towards(call.pbx_addr).await {
                     local_addr = SocketAddr::new(ip, port);
@@ -222,9 +208,7 @@ impl SipProxyManager {
             let handoff = handoff.clone();
             tokio::spawn(async move {
                 let reader = handoff.read_responses(socket.clone());
-                handoff
-                    .deliver_bye(call, cseq, socket, local_addr, name)
-                    .await;
+                handoff.deliver_bye(call, socket, local_addr, None).await;
                 reader.abort();
             });
         }
@@ -250,7 +234,7 @@ impl SipProxyManager {
         let mut served: Vec<Served> = Vec::new();
 
         for Restorable { call, account } in calls {
-            let (ips, host) = self.call_peers(&account, call.pbx_addr, targets);
+            let ips = self.call_peers(&account, call.pbx_addr, targets);
             let udp = call.transport == Transport::Udp.param();
             let (socket, local_addr) = if udp {
                 let Some(socket) = sockets.get(&call.local_addr.port()) else {
@@ -280,7 +264,7 @@ impl SipProxyManager {
                     }
                 };
                 if let Some(flow) = socket.flow() {
-                    flow.set_home(call.pbx_addr, host.clone());
+                    flow.set_home(call.pbx_addr, call.tls_name.clone().unwrap_or_default());
                 }
                 // Replaced once the flow connects.
                 (socket, call.local_addr)
@@ -298,8 +282,8 @@ impl SipProxyManager {
             };
             let reg = Arc::new(RwLock::new(ProxyRegistration::for_call(CallRegistration {
                 device_id,
+                registrar_host: account.effective_registrar().to_string(),
                 config: account,
-                registrar_host: host,
                 socket: socket.clone(),
                 server_addr: call.pbx_addr,
                 local_addr,
@@ -355,23 +339,18 @@ impl SipProxyManager {
         }
     }
 
-    /// Who may speak on a restored call's own socket, and the name its PBX's
-    /// TLS certificate is checked against.
+    /// Who may speak on a restored call's own socket.
     fn call_peers(
         &self,
         account: &SipAccountConfig,
         pbx_addr: SocketAddr,
         targets: &Targets,
-    ) -> (Vec<std::net::IpAddr>, String) {
+    ) -> Vec<std::net::IpAddr> {
         let registrar = account.effective_registrar();
         let mut ips = vec![pbx_addr.ip()];
-        let mut name = tls_server_name(registrar, registrar);
         match targets.get(&target_key(account)) {
             Some(Ok(target)) => {
                 let servers = &target.resolution.servers;
-                if let Some(server) = servers.iter().find(|s| s.addr == pbx_addr) {
-                    name = tls_server_name(&target.host, &server.host);
-                }
                 ips.extend(trustable(
                     &self.resolver,
                     servers.iter().map(|s| s.addr.ip()),
@@ -383,7 +362,7 @@ impl SipProxyManager {
             }
             None => {}
         }
-        (ips, name)
+        ips
     }
 }
 
@@ -486,12 +465,9 @@ async fn restore_ended(db: &Database, handoff: &HandoffManager) {
     }
 }
 
-/// A call that is over and owed a BYE, with its account if that still exists.
-type Owed = (SavedCall, Option<SipAccountConfig>);
-
 /// The saved calls worth bringing back, and the BYEs still owed. The other
 /// rows are deleted.
-async fn load_calls(db: &Database) -> (Vec<Restorable>, Vec<Owed>) {
+async fn load_calls(db: &Database) -> (Vec<Restorable>, Vec<SavedCall>) {
     let mut calls = Vec::new();
     let mut owed = Vec::new();
     let rows = match db.list_calls().await {
@@ -506,14 +482,14 @@ async fn load_calls(db: &Database) -> (Vec<Restorable>, Vec<Owed>) {
         // The parse error is not logged: it can quote the session keys.
         let dropped = match serde_json::from_str::<SavedCall>(&data) {
             Err(_) => "its record is unreadable",
-            // A BYE is owed however old the call was: it may have been a long
-            // one.
-            Ok(call) if call.owed_bye.is_none() && call.created_at < oldest => "it is too old",
+            // A BYE is owed however old the call was, and whatever became of
+            // its device: the record has all it takes.
+            Ok(call) if call.owed_bye.is_some() => {
+                owed.push(call);
+                continue;
+            }
+            Ok(call) if call.created_at < oldest => "it is too old",
             Ok(call) => match account_of(db, &call).await {
-                Ok(account) if call.owed_bye.is_some() => {
-                    owed.push((call, account));
-                    continue;
-                }
                 Ok(Some(account)) => {
                     calls.push(Restorable { call, account });
                     continue;
