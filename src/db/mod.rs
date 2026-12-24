@@ -1,8 +1,27 @@
+use std::str::FromStr;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::sqlite::{SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 
 use crate::sip::SipAccountConfig;
+
+/// Make the database file, and any journal beside it, readable by its owner
+/// only. SQLite gives a new journal the database file's mode.
+fn restrict_to_owner(file: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for suffix in ["", "-journal", "-wal", "-shm"] {
+        let mut name = file.as_os_str().to_owned();
+        name.push(suffix);
+        let path = std::path::PathBuf::from(name);
+        if !path.is_file() {
+            continue;
+        }
+        if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::error!(path = %path.display(), "Cannot restrict the database file: {e}");
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Database {
@@ -77,18 +96,44 @@ impl Database {
     /// connection opened after the last schema change cannot hold a stale
     /// schema, whatever columns a later release adds.
     pub async fn connect(url: &str) -> anyhow::Result<Self> {
+        // Overwrite deleted rows: a call's row holds its SRTP keys.
+        let options = SqliteConnectOptions::from_str(url)?.pragma("secure_delete", "ON");
         let schema_pool = SqlitePoolOptions::new()
             .max_connections(1)
-            .connect(url)
+            .connect_with(options.clone())
             .await?;
+        // Before anything is written: the file holds SIP passwords.
+        restrict_to_owner(options.get_filename());
         Self::migrate(&schema_pool).await?;
         schema_pool.close().await;
 
         let pool = SqlitePoolOptions::new()
             .max_connections(5)
-            .connect(url)
+            .connect_with(options)
             .await?;
         Ok(Self { pool })
+    }
+
+    /// Take the database for this process until the returned file is
+    /// dropped. A second gateway on it would restore, and act on, the same
+    /// calls and registrations.
+    pub fn lock_exclusive(url: &str) -> anyhow::Result<Option<std::fs::File>> {
+        let options = SqliteConnectOptions::from_str(url)?;
+        let database = options.get_filename();
+        if database.as_os_str() == ":memory:" {
+            return Ok(None);
+        }
+        let mut path = database.as_os_str().to_owned();
+        path.push(".lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| anyhow::anyhow!("cannot open the database lock {path:?}: {e}"))?;
+        file.try_lock()
+            .map_err(|e| anyhow::anyhow!("another gateway is using {database:?}: {e}"))?;
+        Ok(Some(file))
     }
 
     /// A private in-memory database (single connection, so it isn't lost).
@@ -234,7 +279,93 @@ impl Database {
             .execute(pool)
             .await?;
 
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS active_calls (
+                call_id TEXT PRIMARY KEY,
+                data TEXT NOT NULL
+            )",
+        )
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS ended_calls (
+                token TEXT PRIMARY KEY,
+                data TEXT NOT NULL,
+                ended_at INTEGER NOT NULL
+            )",
+        )
+        .execute(pool)
+        .await?;
+
         Ok(())
+    }
+
+    pub async fn save_call(&self, call_id: &str, data: &str) -> anyhow::Result<()> {
+        sqlx::query("INSERT OR REPLACE INTO active_calls (call_id, data) VALUES (?, ?)")
+            .bind(call_id)
+            .bind(data)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Every saved active call as `(call_id, data)`.
+    pub async fn list_calls(&self) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(
+            sqlx::query_as::<_, (String, String)>("SELECT call_id, data FROM active_calls")
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    /// In one transaction: remove `call_id`'s row, record each
+    /// `(token, data, ended_at)` as ended, and forget those ended before
+    /// `cutoff`.
+    pub async fn end_call(
+        &self,
+        call_id: Option<&str>,
+        ended: &[(&str, String, i64)],
+        cutoff: i64,
+    ) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        if let Some(call_id) = call_id {
+            sqlx::query("DELETE FROM active_calls WHERE call_id = ?")
+                .bind(call_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        for (token, data, ended_at) in ended {
+            sqlx::query(
+                "INSERT OR REPLACE INTO ended_calls (token, data, ended_at) VALUES (?, ?, ?)",
+            )
+            .bind(*token)
+            .bind(data.as_str())
+            .bind(*ended_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query("DELETE FROM ended_calls WHERE ended_at < ?")
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Calls that ended at or after `cutoff`, as `(token, data)`.
+    pub async fn list_ended_calls(&self, cutoff: i64) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(sqlx::query_as::<_, (String, String)>(
+            "SELECT token, data FROM ended_calls WHERE ended_at >= ?",
+        )
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Make every later query fail (tests).
+    #[cfg(test)]
+    pub async fn break_for_test(&self) {
+        self.pool.close().await;
     }
 
     pub async fn upsert_device(&self, device: &DeviceRecord) -> anyhow::Result<()> {

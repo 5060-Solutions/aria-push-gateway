@@ -15,7 +15,7 @@ graph TB
         PUSH[Push Notification Manager]
         HANDOFF[Call Handoff Manager]
         API[REST API<br/>Axum HTTP Server]
-        DB[(SQLite<br/>Device Registry)]
+        DB[(SQLite<br/>Devices and calls)]
     end
 
     subgraph "Mobile Devices"
@@ -382,6 +382,65 @@ and not empty:
 Apps should treat any non-empty value as a call coming back (`move` is the
 only value today; compare it without regard to case). Apps that do not know
 the field ignore it and ring the call as usual.
+
+## Calls over a restart
+
+Media goes directly between the app and the PBX, so a call outlives the
+gateway process. The gateway saves each answered call's SIP dialog in its
+database and picks it up again at startup, before the HTTP API answers, so a
+deploy or a crash does not end calls. Calls still ringing are not saved.
+Recently ended calls are saved too, so `/status` keeps reporting `ended` and
+its `reason` for two minutes. A database error is logged and never fails or
+delays a call.
+
+- **UDP:** the call's local port is bound again, and the device's registration
+  takes it back, so the Contact the PBX has stays good. The gateway must keep
+  its address as well (in Docker, use host networking). If the port or address
+  changed, the PBX may still send its requests to the old one.
+- **TCP and TLS:** the old connection is gone. Each restored call gets a
+  connection of its own to the PBX node it was on, whichever node its device
+  registers with. The PBX moves a dialog's signaling to a new connection when
+  an in-dialog request arrives on it and the old one has closed, so the check
+  below also shows it where to send its own requests. A PBX that does not do
+  that sends an incoming call's requests to the device's registration, which
+  the gateway accepts.
+- **The check:** an in-dialog `OPTIONS` with the current Contact, sent once the
+  call's connection is up (and its device has registered, for at most 5 s),
+  again when that connection is replaced, and every 90 seconds. Attempts that
+  get no answer back off, up to that interval. aria-cloud-pbx answers with `X-Aria-Dialog: known` or `unknown`. Only two `unknown` (or
+  `481`) answers, the second asked at least 5 seconds after the first, end the
+  call (`bye_from_remote`): a dialog changing form at the PBX can be missing for
+  a moment. Any other answer between them starts the count over; silence and a
+  lost connection leave it. Nothing else ends the call, and no BYE is sent.
+  The next CSeq jumps ahead by 100, in case the last writes were lost.
+- **Hanging up:** when the gateway ends a call, the app is answered at once and
+  the BYE is sent in the background, over a new connection if the old one
+  failed. A BYE that went out waits 32 seconds for its answer. One that no
+  connection took in 32 seconds is tried about once a minute until 10 minutes
+  after the hang-up. Meanwhile the call's row says only that a BYE is owed (no
+  session, no keys), so a gateway stopped in that time sends it after the
+  restart and never restores the call.
+- **TLS:** every later connection of a call (restore, check, BYE) checks the
+  certificate against the name checked on the connection the call was set up
+  on, which is saved with the call.
+- **A media update in flight:** the offer is saved before it is sent. After a
+  crash before the answer, the offer is the session restored: the phone has
+  moved to it, and the PBX may have accepted it.
+- **Startup:** the HTTP API answers without waiting for connections or
+  REGISTERs. One gateway may use a database at a time (`<database>.lock`); a
+  second one refuses to start.
+- A call the gateway was relaying media for cannot come back with its audio
+  and is ended (`no_media`). A call saved more than 24 hours ago, or whose
+  device is gone, is dropped.
+
+The database holds SIP passwords and, while a call is up, its session
+description with the SRTP keys. The gateway makes the file readable by its
+owner only, drops a call's session from its row when the call ends, deletes the
+row once any BYE is done with, and overwrites deleted data. Treat backups of it
+as secrets.
+
+On `SIGTERM` or `SIGINT` the gateway writes what is queued and exits; it does
+not wait for calls or for unanswered BYEs.
 
 ## Deploying
 

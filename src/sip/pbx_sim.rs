@@ -19,12 +19,12 @@ use crate::push::mock::MockFcm;
 use crate::push::PushManager;
 
 /// A private CA and certificates it issues.
-struct TestCa {
+pub(crate) struct TestCa {
     issuer: rcgen::CertifiedIssuer<'static, rcgen::KeyPair>,
 }
 
 impl TestCa {
-    fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         params
@@ -36,12 +36,12 @@ impl TestCa {
         }
     }
 
-    fn pem(&self) -> String {
+    pub(crate) fn pem(&self) -> String {
         self.issuer.pem()
     }
 
     /// A TLS acceptor presenting a certificate for `names`.
-    fn acceptor(&self, names: &[&str]) -> tokio_rustls::TlsAcceptor {
+    pub(crate) fn acceptor(&self, names: &[&str]) -> tokio_rustls::TlsAcceptor {
         let params =
             rcgen::CertificateParams::new(names.iter().map(|n| n.to_string()).collect::<Vec<_>>())
                 .unwrap();
@@ -381,8 +381,13 @@ async fn a_tls_failure_never_falls_back_to_udp() {
     // domain also publishes UDP on the same port.
     let rogue = TestCa::new("Rogue CA");
     let trusted = TestCa::new("Aria test CA");
-    let n1 = Node::start(Some(rogue.acceptor(&["sip.test", "node1.sip.test"]))).await;
-    let udp = UdpSocket::bind(("127.0.0.1", n1.port)).await.unwrap();
+    // The node's TCP port is random; its UDP twin may be taken.
+    let (n1, udp) = loop {
+        let n1 = Node::start(Some(rogue.acceptor(&["sip.test", "node1.sip.test"]))).await;
+        if let Ok(udp) = UdpSocket::bind(("127.0.0.1", n1.port)).await {
+            break (n1, udp);
+        }
+    };
     let mut table = dns("_sips._tcp", &[("node1.sip.test", n1.port)]);
     table.srv.insert(
         "_sip._udp.sip.test".into(),

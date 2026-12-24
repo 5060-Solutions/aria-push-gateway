@@ -257,7 +257,12 @@ impl SipSocket {
     pub async fn send_to(&self, buf: &[u8], dest: SocketAddr) -> io::Result<usize> {
         match &self.kind {
             Kind::Udp(s) => s.send_to(buf, dest).await,
-            Kind::Stream(f) => f.send(buf, dest),
+            Kind::Stream(f) => {
+                if f.home.get().is_some_and(|(peer, _)| *peer == dest) {
+                    f.connect_home().await?;
+                }
+                f.send(buf, dest)
+            }
         }
     }
 
@@ -307,6 +312,14 @@ impl Drop for Conn {
 /// A TCP/TLS flow to the registrar: one connection at a time, replaced on
 /// reconnect, with a stable inbound queue.
 pub struct Flow {
+    /// The one peer of a flow that carries a single restored call, and the
+    /// name its certificate is checked against.
+    home: std::sync::OnceLock<(SocketAddr, String)>,
+    /// The name each peer's certificate was checked against when this flow
+    /// connected to it.
+    names: Mutex<std::collections::HashMap<SocketAddr, String>>,
+    /// One connect at a time.
+    connecting: tokio::sync::Mutex<()>,
     transport: Transport,
     tls: Option<TlsClient>,
     conn: Mutex<Option<Conn>>,
@@ -341,6 +354,9 @@ impl Flow {
             tls,
             conn: Mutex::new(None),
             next_generation: AtomicU64::new(1),
+            home: std::sync::OnceLock::new(),
+            names: Mutex::default(),
+            connecting: Default::default(),
             inbound_tx,
             inbound_rx: tokio::sync::Mutex::new(inbound_rx),
             failures: watch::channel(0).0,
@@ -412,11 +428,16 @@ impl Flow {
     /// checked against `server_name`). A connection to another peer is
     /// closed first. Fails when the connect or handshake fails or times out.
     pub async fn ensure(self: &Arc<Self>, peer: SocketAddr, server_name: &str) -> io::Result<()> {
+        let _connecting = self.connecting.lock().await;
         if self.peer() == Some(peer) {
             return Ok(());
         }
         self.lock().take();
         let (io, local) = self.open(peer, server_name).await?;
+        self.names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(peer, server_name.to_string());
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel::<Bytes>();
         let (read, write) = tokio::io::split(io);
@@ -426,7 +447,7 @@ impl Flow {
             peer,
             generation,
         ));
-        let writer = tokio::spawn(Self::write_loop(
+        tokio::spawn(Self::write_loop(
             Arc::downgrade(self),
             write,
             rx,
@@ -438,14 +459,45 @@ impl Flow {
             peer,
             local,
             tx,
-            tasks: vec![
-                reader.abort_handle(),
-                writer.abort_handle(),
-                pinger.abort_handle(),
-            ],
+            // Not the writer: it ends once what is queued has gone out.
+            tasks: vec![reader.abort_handle(), pinger.abort_handle()],
         });
         tracing::info!(transport = ?self.transport, %peer, %local, "SIP flow connected");
         Ok(())
+    }
+
+    /// The name checked when this flow last connected to `peer`.
+    pub fn name_of(&self, peer: SocketAddr) -> Option<String> {
+        let names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        names.get(&peer).cloned()
+    }
+
+    /// Make `peer` this flow's one peer: a send to it connects first when
+    /// the flow is down.
+    pub fn set_home(&self, peer: SocketAddr, server_name: String) {
+        let _ = self.home.set((peer, server_name));
+    }
+
+    /// Whether [`Self::set_home`] gave this flow its peer.
+    pub fn has_home(&self) -> bool {
+        self.home.get().is_some()
+    }
+
+    /// A new flow like this one (transport, TLS settings and keep-alive),
+    /// for one peer.
+    pub fn sibling(&self, peer: SocketAddr, server_name: String) -> Arc<Self> {
+        let flow = Self::new(self.transport, self.tls.clone());
+        flow.set_keepalive(self.keepalive());
+        flow.set_home(peer, server_name);
+        flow
+    }
+
+    /// Connect to the peer given to [`Self::set_home`], if not connected.
+    pub async fn connect_home(self: &Arc<Self>) -> io::Result<()> {
+        match self.home.get() {
+            Some((peer, name)) => self.ensure(*peer, name).await,
+            None => Ok(()),
+        }
     }
 
     async fn open(
@@ -569,17 +621,21 @@ impl Flow {
         generation: u64,
     ) {
         while let Some(buf) = rx.recv().await {
-            let r = async {
+            let r = tokio::time::timeout(CONNECT_TIMEOUT, async {
                 write.write_all(&buf).await?;
                 write.flush().await
-            };
-            if let Err(e) = r.await {
+            });
+            if let Err(e) = r
+                .await
+                .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+            {
                 if let Some(f) = flow.upgrade() {
                     f.fail(generation, &format!("write error: {e}"));
                 }
                 return;
             }
         }
+        let _ = tokio::time::timeout(CONNECT_TIMEOUT, write.shutdown()).await;
     }
 
     /// RFC 5626 §4.4.1 CRLF keep-alive: ping, and fail the flow when no
@@ -954,5 +1010,42 @@ mod tests {
             server.await.unwrap(),
             Some(rustls::NamedGroup::X25519MLKEM768)
         );
+    }
+
+    /// A call's own flow is dropped right after the 200 to the PBX's BYE is
+    /// queued: that 200 must still go out.
+    #[tokio::test]
+    async fn what_is_queued_goes_out_when_the_flow_is_dropped() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        let flow = Flow::new(Transport::Tcp, None);
+        flow.ensure(peer, "").await.unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        let socket = SipSocket::stream(flow);
+        socket
+            .send_to(b"SIP/2.0 200 OK\r\n\r\n", peer)
+            .await
+            .unwrap();
+        drop(socket);
+        let mut got = Vec::new();
+        server.read_to_end(&mut got).await.unwrap();
+        assert!(got.starts_with(b"SIP/2.0 200 OK"), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn a_write_the_peer_never_takes_fails_the_flow() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = listener.local_addr().unwrap();
+        let flow = Flow::new(Transport::Tcp, None);
+        flow.pin_keepalive(Duration::ZERO);
+        flow.ensure(peer, "").await.unwrap();
+        let (_never_read, _) = listener.accept().await.unwrap();
+        let mut failed = flow.failures();
+        flow.send(&vec![b'x'; 32 << 20], peer).unwrap();
+        tokio::time::timeout(Duration::from_secs(8), failed.changed())
+            .await
+            .expect("the write never timed out")
+            .unwrap();
     }
 }
