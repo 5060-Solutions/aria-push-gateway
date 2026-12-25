@@ -25,28 +25,46 @@ const TOKEN_LIFETIME_SECS: u64 = 60;
 /// log it.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Notice {
+    pub kind: Kind,
     pub platform: String,
     #[serde(default)]
     pub push_token: String,
+    /// The sender's app class for a moved device: the listed bundle id, or
+    /// empty for the main app.
     #[serde(default)]
-    pub bundle_id: Option<String>,
-    /// Set for a registration and for the removal of one device; a removal by
-    /// platform and token has none.
+    pub app: String,
+    /// The moved device's bundle id, for the receiver to class by its own
+    /// rule.
+    #[serde(default)]
+    pub bundle_id: String,
+    /// The moved device's SIP user; a removal has none.
     #[serde(default)]
     pub sip_username: Option<String>,
 }
 
+/// What happened at the sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// The phone registered there.
+    Moved,
+    /// The PBX removed it, by platform and push token.
+    Removed,
+}
+
 impl Notice {
-    /// What makes a later notice about the same device replace this one.
-    pub fn device_key(&self) -> String {
+    /// What makes a later notice of `kind` about the same device replace an
+    /// earlier one.
+    pub fn key(&self, kind: Kind) -> String {
+        let kind = match kind {
+            Kind::Moved => "moved",
+            Kind::Removed => "removed",
+        };
         if self.push_token.is_empty() {
-            format!(
-                "{}:{}",
-                self.platform,
-                self.sip_username.as_deref().unwrap_or_default()
-            )
+            let sip_user = self.sip_username.as_deref().unwrap_or_default();
+            format!("{kind}:{}:{sip_user}", self.platform)
         } else {
-            self.push_token.clone()
+            format!("{kind}:{}", self.push_token)
         }
     }
 }

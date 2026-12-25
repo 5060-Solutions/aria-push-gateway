@@ -1847,8 +1847,7 @@ async fn no_register_is_sent_for_a_device_removed_while_connecting() {
     let proxy = gateway.proxy.clone();
     gateway
         .run(async move { proxy.unregister_device(DEVICE).await })
-        .await
-        .unwrap();
+        .await;
     let sent = tokio::time::timeout(Duration::from_secs(2), slow.receive("REGISTER ")).await;
     assert!(sent.is_err(), "registered a removed device");
     assert_eq!(slow.registers, 0);

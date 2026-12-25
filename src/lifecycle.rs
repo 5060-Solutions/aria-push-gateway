@@ -10,18 +10,19 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, Notify, OwnedMutexGuard, Semaphore};
 use tokio::task::{AbortHandle, JoinSet};
 
 use crate::db::{Database, DeviceRecord, PeerNotice, PendingRetirement};
 use crate::handoff::HandoffManager;
-use crate::peers::{Notice, Peer, WireNotice};
+use crate::peers::{Kind, Notice, Peer, WireNotice};
 use crate::push::{DeadToken, PushManager};
 use crate::sip::SipProxyManager;
 
-/// A notice not delivered for this long is given up.
+/// A notice not delivered for this long is given up, and an older age than
+/// this is not believed.
 const NOTICE_LIFETIME: Duration = Duration::from_secs(24 * 3600);
 /// Longest wait between two attempts to deliver a notice.
 const MAX_BACKOFF_SECS: i64 = 300;
@@ -57,9 +58,20 @@ pub struct Lifecycle {
     peers: Vec<Peer>,
     jwt_secret: String,
     timing: Timing,
-    /// One lock per user: registrations, heartbeats, sign-outs and removals
-    /// of a user's devices happen one at a time.
+    /// One lock per user: changes to a user's devices happen one at a time.
+    /// Held for database work only, never across the network.
     users: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Where the monotonic readings below count from.
+    started: Instant,
+    /// When each device's phone was last heard from by this process, so that
+    /// a step of the clock cannot make a contact look old.
+    contacts: Mutex<HashMap<String, i64>>,
+    /// The monotonic time of each waiting removal's notice, by device and
+    /// its wall clock time.
+    noticed: Mutex<HashMap<(String, i64), i64>>,
+    /// The monotonic reading for each notice this process queued, by user
+    /// and its wall clock time.
+    queued_at: Mutex<HashMap<(String, i64), i64>>,
     /// A notice was queued.
     queued: Notify,
     dead_tokens: Mutex<Option<mpsc::UnboundedReceiver<DeadToken>>>,
@@ -101,6 +113,10 @@ impl Lifecycle {
             jwt_secret,
             timing,
             users: Mutex::default(),
+            started: Instant::now(),
+            contacts: Mutex::default(),
+            noticed: Mutex::default(),
+            queued_at: Mutex::default(),
             queued: Notify::new(),
             dead_tokens: Mutex::new(Some(dead_rx)),
             tasks: Mutex::default(),
@@ -157,6 +173,53 @@ impl Lifecycle {
         }
     }
 
+    /// Forget the contacts seen by this process (tests: a restart).
+    #[cfg(test)]
+    pub fn forget_contacts(&self) {
+        locked(&self.contacts).clear();
+    }
+
+    /// Milliseconds since this process started, which no clock change moves.
+    fn monotonic_ms(&self) -> i64 {
+        millis(self.started.elapsed())
+    }
+
+    /// The phone of `device_id` has just registered or sent a heartbeat.
+    pub fn seen(&self, device_id: &str) {
+        let now = self.monotonic_ms();
+        locked(&self.contacts).insert(device_id.to_string(), now);
+    }
+
+    /// Whether `device_id`'s phone was heard from after the time `pending`
+    /// speaks of, `slack` allowing for that time being read late. Unknown
+    /// means it was.
+    async fn heard_since(
+        &self,
+        device_id: &str,
+        effective_ms: i64,
+        slack: Duration,
+    ) -> anyhow::Result<bool> {
+        let contact = locked(&self.contacts).get(device_id).copied();
+        if let Some(contact) = contact {
+            let noticed = locked(&self.noticed)
+                .get(&(device_id.to_string(), effective_ms))
+                .copied();
+            // A notice from before this process is older than anything it
+            // has heard.
+            return Ok(noticed.is_none_or(|at| contact.saturating_add(millis(slack)) >= at));
+        }
+        Ok(self
+            .db
+            .last_contact_ms(device_id)
+            .await?
+            .is_none_or(|contact| contact.saturating_add(millis(slack)) >= effective_ms))
+    }
+
+    /// How late a notice's time may be read when it is judged a second time.
+    fn second_slack(&self) -> Duration {
+        self.timing.margin / 3
+    }
+
     /// Hold while changing `user_id`'s devices.
     pub async fn lock_user(&self, user_id: &str) -> OwnedMutexGuard<()> {
         let lock = {
@@ -169,11 +232,10 @@ impl Lifecycle {
 
     /// End a device now: its SIP registration, its push entry and its row.
     pub async fn retire(&self, device_id: &str, reason: &str) -> anyhow::Result<()> {
-        if let Err(e) = self.sip_proxy.unregister_device(device_id).await {
-            tracing::warn!(device_id = %device_id, "Failed to unregister: {e}");
-        }
+        self.sip_proxy.unregister_device(device_id).await;
         self.push_manager.unregister_device(device_id).await;
         self.db.deactivate_device(device_id).await?;
+        locked(&self.contacts).remove(device_id);
         tracing::info!(device_id = %device_id, reason, "Device removed");
         Ok(())
     }
@@ -190,25 +252,35 @@ impl Lifecycle {
         let Some(effective) = pending.effective_ms else {
             return Ok(false);
         };
-        // Unknown means keep.
-        Ok(self
-            .db
-            .last_contact_ms(&device.id)
-            .await?
-            .is_some_and(|contact| contact.saturating_add(millis(self.timing.margin)) < effective))
+        let slack = if pending.second_look_ms.is_some() {
+            self.second_slack()
+        } else {
+            self.timing.margin
+        };
+        Ok(!self.heard_since(&device.id, effective, slack).await?)
+    }
+
+    async fn drop_pending(&self, pending: &PendingRetirement) -> anyhow::Result<()> {
+        if let Some(effective) = pending.effective_ms {
+            locked(&self.noticed).remove(&(pending.device_id.clone(), effective));
+        }
+        self.db.drop_retirement(pending).await
     }
 
     /// Remove `pending`'s device if it still applies and has no call;
     /// otherwise keep the removal for later, or drop it. The user's lock is
     /// held by the caller.
     async fn retire_when_idle(&self, pending: PendingRetirement) -> anyhow::Result<()> {
+        if pending.second_look_ms.is_some_and(|at| now_ms() < at) {
+            return self.db.defer_retirement(&pending).await;
+        }
         let device = self.db.get_device(&pending.device_id).await?;
         let Some(device) = device.filter(|d| d.active) else {
-            return self.db.drop_retirement(&pending).await;
+            return self.drop_pending(&pending).await;
         };
         if !self.still_applies(&device, &pending).await? {
             tracing::debug!(device_id = %device.id, "Device is in use again; kept");
-            return self.db.drop_retirement(&pending).await;
+            return self.drop_pending(&pending).await;
         }
         if self.handoff.has_call(&device).await {
             return self.db.defer_retirement(&pending).await;
@@ -219,7 +291,7 @@ impl Lifecycle {
             "phone moved to another gateway or signed out"
         };
         self.retire(&device.id, reason).await?;
-        self.db.drop_retirement(&pending).await
+        self.drop_pending(&pending).await
     }
 
     async fn finish_retirements(&self) {
@@ -259,6 +331,7 @@ impl Lifecycle {
                 device_id: dead.device_id.clone(),
                 effective_ms: None,
                 dead_token: Some(dead.token.clone()),
+                second_look_ms: None,
             })
             .await
         };
@@ -269,8 +342,22 @@ impl Lifecycle {
     }
 
     /// Queue, for every peer, what happened to `user_id`'s phone here at
-    /// `effective_ms`. Delivery is in the background.
-    pub async fn announce(&self, user_id: &str, notice: &Notice, effective_ms: i64) {
+    /// `effective_ms`. Delivery is in the background. A "moved here" notice
+    /// names the device it is about.
+    pub async fn announce(
+        &self,
+        user_id: &str,
+        notice: &Notice,
+        effective_ms: i64,
+        device_id: Option<&str>,
+    ) {
+        {
+            let now = self.monotonic_ms();
+            let mut queued = locked(&self.queued_at);
+            queued.retain(|_, at| now.saturating_sub(*at) <= millis(NOTICE_LIFETIME));
+            let age = now_ms().saturating_sub(effective_ms).max(0);
+            queued.insert((user_id.to_string(), effective_ms), now.saturating_sub(age));
+        }
         let body = match serde_json::to_string(notice) {
             Ok(body) => body,
             Err(e) => {
@@ -284,9 +371,10 @@ impl Lifecycle {
                 .queue_peer_notice(
                     &peer.url,
                     user_id,
-                    &notice.device_key(),
+                    &notice.key(notice.kind),
                     &body,
                     effective_ms,
+                    device_id,
                 )
                 .await
             {
@@ -301,52 +389,99 @@ impl Lifecycle {
     /// has been here since. Nothing is passed on.
     pub async fn apply_notice(&self, user_id: &str, wire: WireNotice) -> anyhow::Result<()> {
         // Fixed on arrival: waiting for the lock must not make it younger.
-        let effective = now_ms().saturating_sub(i64::try_from(wire.age_ms).unwrap_or(i64::MAX));
+        let (arrived, arrived_monotonic) = (now_ms(), self.monotonic_ms());
+        let Some(age) = i64::try_from(wire.age_ms)
+            .ok()
+            .filter(|age| *age <= millis(NOTICE_LIFETIME))
+        else {
+            tracing::warn!(user = %user_id, "Ignoring a peer notice of implausible age");
+            return Ok(());
+        };
+        let effective = arrived.saturating_sub(age);
         let notice = wire.notice;
         let _guard = self.lock_user(user_id).await;
-        // What we still had to tell the peers is older than what one of them
-        // knows.
+        // What we still had to tell the peers about this phone being here is
+        // older than what one of them knows.
         self.db
-            .cancel_peer_notices(user_id, &notice.device_key(), effective)
+            .cancel_peer_notices(user_id, &notice.key(Kind::Moved), effective)
             .await?;
 
+        for device_id in self.replaced_by(user_id, &notice).await? {
+            locked(&self.noticed).insert(
+                (device_id.clone(), effective),
+                arrived_monotonic.saturating_sub(age),
+            );
+            let mut pending = PendingRetirement {
+                device_id,
+                effective_ms: Some(effective),
+                dead_token: None,
+                second_look_ms: None,
+            };
+            if self
+                .heard_since(&pending.device_id, effective, self.timing.margin)
+                .await?
+            {
+                // Within the margin the order is unsure: look once more when
+                // it has passed, and act if nothing was heard since.
+                if self
+                    .heard_since(&pending.device_id, effective, self.second_slack())
+                    .await?
+                {
+                    self.drop_pending(&pending).await?;
+                    continue;
+                }
+                pending.second_look_ms = Some(now_ms().saturating_add(millis(self.timing.margin)));
+            }
+            self.retire_when_idle(pending).await?;
+        }
+        Ok(())
+    }
+
+    /// `user_id`'s devices here that `notice` speaks of.
+    async fn replaced_by(&self, user_id: &str, notice: &Notice) -> anyhow::Result<Vec<String>> {
         let token = Some(notice.push_token.as_str()).filter(|t| !t.is_empty());
-        let mut ids = match &notice.sip_username {
-            Some(sip_username) => {
+        let mut ids = match notice.kind {
+            // A removal names a push token; only a watch without one is named
+            // by its platform.
+            Kind::Removed => match token {
+                Some(token) => self.db.user_devices_for_token(user_id, token).await?,
+                None => {
+                    self.db
+                        .active_devices_matching(user_id, &notice.platform, None)
+                        .await?
+                }
+            },
+            Kind::Moved => {
                 let mut ids = self
                     .db
-                    .user_devices_for_sip_user(
-                        user_id,
-                        sip_username,
-                        matches!(notice.platform.as_str(), "watchos" | "wearos"),
-                        notice.bundle_id.as_deref(),
-                        &self.push_manager.app_ids(),
-                    )
+                    .user_devices_for_token(user_id, &notice.push_token)
                     .await?;
-                ids.extend(
-                    self.db
-                        .user_devices_for_token(user_id, &notice.push_token)
-                        .await?,
-                );
+                let apps = self.push_manager.app_ids();
+                let app = Some(notice.app.as_str()).filter(|a| !a.is_empty());
+                // By SIP user only within the sender's app class, and only if
+                // the device's bundle falls in that class by the rule here:
+                // an app one of the two does not list has no class to share.
+                let here = Some(notice.bundle_id.as_str()).filter(|b| apps.iter().any(|a| a == b));
+                let known = app == here;
+                if let Some(sip_username) = notice.sip_username.as_deref().filter(|_| known) {
+                    ids.extend(
+                        self.db
+                            .user_devices_for_sip_user(
+                                user_id,
+                                sip_username,
+                                matches!(notice.platform.as_str(), "watchos" | "wearos"),
+                                app,
+                                &apps,
+                            )
+                            .await?,
+                    );
+                }
                 ids
-            }
-            None => {
-                self.db
-                    .active_devices_matching(user_id, &notice.platform, token)
-                    .await?
             }
         };
         ids.sort();
         ids.dedup();
-        for device_id in ids {
-            self.retire_when_idle(PendingRetirement {
-                device_id,
-                effective_ms: Some(effective),
-                dead_token: None,
-            })
-            .await?;
-        }
-        Ok(())
+        Ok(ids)
     }
 
     /// Try every notice that is due.
@@ -364,7 +499,12 @@ impl Lifecycle {
             let peer = self.peers.iter().find(|p| p.url == row.peer).cloned();
             let secret = self.jwt_secret.clone();
             let db = self.db.clone();
-            deliveries.spawn(async move { deliver(db, peer, &secret, row).await });
+            // How long this process has had the notice says how old it is at
+            // least, should the clock have gone back since.
+            let held = locked(&self.queued_at)
+                .get(&(row.user_id.clone(), row.effective_ms))
+                .map(|at| self.monotonic_ms().saturating_sub(*at));
+            deliveries.spawn(async move { deliver(db, peer, &secret, row, held).await });
         }
         while deliveries.join_next().await.is_some() {}
     }
@@ -408,22 +548,47 @@ impl Lifecycle {
     }
 }
 
+/// Whether this instance still holds the device a "moved here" notice is
+/// about. A removal is about none.
+async fn still_holds(db: &Database, row: &PeerNotice, notice: &Notice) -> anyhow::Result<bool> {
+    let Some(device_id) = &row.device_id else {
+        return Ok(notice.kind == Kind::Removed);
+    };
+    Ok(db
+        .get_device(device_id)
+        .await?
+        .is_some_and(|d| d.active && d.user_id == row.user_id && d.push_token == notice.push_token))
+}
+
 /// One attempt at `row`; on failure it is put back with a longer wait.
-async fn deliver(db: Database, peer: Option<Peer>, jwt_secret: &str, row: PeerNotice) {
-    let age = now_ms().saturating_sub(row.created_ms);
+async fn deliver(
+    db: Database,
+    peer: Option<Peer>,
+    jwt_secret: &str,
+    row: PeerNotice,
+    held: Option<i64>,
+) {
     let result = async {
         let Some(peer) = peer else {
             tracing::info!(peer = %row.peer, "Dropping a notice for a peer no longer configured");
             return db.delete_peer_notice(&row.id).await;
         };
-        if age > millis(NOTICE_LIFETIME) {
+        // A negative age (the clock went back) says nothing about when.
+        let age = now_ms().saturating_sub(row.effective_ms);
+        let Some(age_ms) = u64::try_from(age)
+            .ok()
+            .map(|wall| wall.max(held.and_then(|h| u64::try_from(h).ok()).unwrap_or(0)))
+            .filter(|_| age <= millis(NOTICE_LIFETIME))
+        else {
             tracing::warn!(user = %row.user_id, peer = %row.peer, "Giving up on a peer notice");
             return db.delete_peer_notice(&row.id).await;
-        }
-        let wire = WireNotice {
-            age_ms: u64::try_from(now_ms().saturating_sub(row.effective_ms)).unwrap_or(0),
-            notice: serde_json::from_str(&row.notice)?,
         };
+        let notice: Notice = serde_json::from_str(&row.notice)?;
+        if !still_holds(&db, &row, &notice).await? {
+            tracing::debug!(user = %row.user_id, peer = %row.peer, "Notice no longer true; dropped");
+            return db.delete_peer_notice(&row.id).await;
+        }
+        let wire = WireNotice { age_ms, notice };
         match peer.deliver(&row.user_id, jwt_secret, &wire).await {
             Ok(()) => db.delete_peer_notice(&row.id).await,
             Err(e) => {

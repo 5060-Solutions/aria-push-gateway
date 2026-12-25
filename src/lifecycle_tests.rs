@@ -68,6 +68,18 @@ async fn gateway(
     db: Database,
     push: PushManager,
 ) -> Gateway {
+    gateway_timed(listener, peers, db, push, timing()).await
+}
+
+async fn gateway_timed(
+    listener: TcpListener,
+    peers: &[&str],
+    db: Database,
+    push: PushManager,
+    timing: Timing,
+) -> Gateway {
+    // As `main` does; the tests' own HTTP clients need it too.
+    crate::sip::transport::install_default_crypto_provider();
     let peers = peers
         .iter()
         .map(|url| {
@@ -87,7 +99,7 @@ async fn gateway(
         handoff.clone(),
         peers,
         SECRET.to_string(),
-        timing(),
+        timing,
     );
     lifecycle.spawn();
     let down = Arc::new(AtomicBool::new(false));
@@ -205,9 +217,11 @@ impl Gateway {
             .bearer_auth(jwt(user))
             .json(&serde_json::json!({
                 "age_ms": age_ms,
+                "kind": "moved",
                 "platform": phone.platform,
                 "push_token": phone.token,
-                "bundle_id": phone.bundle,
+                "app": "",
+                "bundle_id": phone.bundle.unwrap_or_default(),
                 "sip_username": phone.sip_user,
             }))
             .send()
@@ -343,6 +357,9 @@ async fn a_stale_notice_and_one_within_the_margin_are_ignored() {
     let (a, _b) = pair().await;
     let id = a.register(&PHONE).await;
     a.notice("user", 60_000, &PHONE).await;
+    tokio::time::sleep(MOVE).await;
+    assert_eq!(a.active().await, std::slice::from_ref(&id));
+    let id = a.register(&PHONE).await;
     a.notice("user", 0, &PHONE).await;
     assert_eq!(a.active().await, [id]);
 }
@@ -475,7 +492,7 @@ async fn a_notice_is_never_passed_on() {
 }
 
 #[tokio::test]
-async fn signing_out_reaches_the_peer_by_id_and_by_token() {
+async fn signing_out_by_platform_and_token_reaches_the_peer() {
     let (a, b) = pair().await;
     // Copies the peer was never told about, as left by an older build.
     for (user, id) in [("user", "stale-1"), ("other", "stale-2")] {
@@ -486,32 +503,9 @@ async fn signing_out_reaches_the_peer_by_id_and_by_token() {
         device.updated_at -= chrono::Duration::hours(1);
         a.db.upsert_device(&device).await.unwrap();
     }
-    b.down.store(false, Ordering::SeqCst);
-    let mut old_phone = test_device("on-b", "android");
-    old_phone.push_token = "phone-token".into();
-    old_phone.updated_at -= chrono::Duration::minutes(1);
-    b.db.upsert_device(&old_phone).await.unwrap();
-
-    b.sign_out("user", "on-b").await;
-    until("sign-out by id reaches A", async || {
-        a.active().await == ["stale-2"]
-    })
-    .await;
-
-    // By platform and token, with nothing left to remove here.
-    let status = reqwest::Client::new()
-        .delete(b.url("/v1/devices"))
-        .bearer_auth(jwt("other"))
-        .json(&serde_json::json!({"platform": "android", "push_token": "phone-token"}))
-        .send()
-        .await
-        .unwrap()
-        .status();
-    assert_eq!(status.as_u16(), 200);
-    until("sign-out by token reaches A", async || {
-        a.active().await.is_empty()
-    })
-    .await;
+    // With nothing to remove here.
+    b.delete_by_token("user", "android", "phone-token").await;
+    until("it reaches A", async || a.active().await == ["stale-2"]).await;
 }
 
 #[tokio::test]
@@ -531,9 +525,11 @@ async fn a_notice_reaches_a_peer_at_its_pinned_address() {
     let notice = crate::peers::WireNotice {
         age_ms: 0,
         notice: crate::peers::Notice {
+            kind: crate::peers::Kind::Moved,
             platform: PHONE.platform.into(),
             push_token: PHONE.token.into(),
-            bundle_id: None,
+            app: String::new(),
+            bundle_id: String::new(),
             sip_username: Some(PHONE.sip_user.into()),
         },
     };
@@ -841,4 +837,426 @@ async fn a_good_token_is_checked_again_a_day_later() {
     let in_a_day = chrono::Utc::now().timestamp_millis() + 24 * 3600 * 1000;
     assert!((due - in_a_day).abs() < 5000);
     assert!(p.kept("a").await);
+}
+
+// ── Ways a phone once ended up registered nowhere ───────────────────────────
+
+/// Takes TCP connections and never completes TLS: a PBX node that hangs.
+async fn dead_tls() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            held.push(listener.accept().await);
+        }
+    });
+    port
+}
+
+impl Gateway {
+    /// A registration whose SIP side is a PBX that hangs.
+    fn register_hanging(&self, phone: &Phone, port: u16) -> reqwest::RequestBuilder {
+        reqwest::Client::new()
+            .post(self.url("/v1/devices"))
+            .bearer_auth(jwt(phone.user))
+            .json(&serde_json::json!({
+                "platform": phone.platform,
+                "push_token": phone.token,
+                "bundle_id": phone.bundle,
+                "sip_username": phone.sip_user,
+                "sip_password": "secret",
+                "sip_domain": "127.0.0.1",
+                "sip_transport": "tls",
+                "sip_port": port,
+            }))
+    }
+
+    async fn register_tls(&self, phone: &Phone, port: u16) -> String {
+        let response = self.register_hanging(phone, port).send().await.unwrap();
+        assert!(response.status().is_success(), "{}", response.status());
+        let body: serde_json::Value = response.json().await.unwrap();
+        body["device_id"].as_str().unwrap().to_string()
+    }
+
+    async fn delete_by_token(&self, user: &str, platform: &str, token: &str) {
+        let status = reqwest::Client::new()
+            .delete(self.url("/v1/devices"))
+            .bearer_auth(jwt(user))
+            .json(&serde_json::json!({"platform": platform, "push_token": token}))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status.as_u16(), 200);
+    }
+}
+
+async fn lone(push: PushManager) -> Gateway {
+    let (l, _) = listener().await;
+    let db = Database::connect_in_memory().await.unwrap();
+    gateway(l, &[], db, push).await
+}
+
+// 1
+#[tokio::test]
+async fn failing_back_while_the_old_instance_is_still_heartbeated_keeps_the_new_registration() {
+    // The production margin.
+    let (al, au) = listener().await;
+    let (bl, bu) = listener().await;
+    let db = Database::connect_in_memory().await.unwrap();
+    let a = gateway_timed(al, &[&bu], db, PushManager::new_noop(), Timing::default()).await;
+    let db = Database::connect_in_memory().await.unwrap();
+    let b = gateway_timed(bl, &[&au], db, PushManager::new_noop(), Timing::default()).await;
+    let on_b = b.register(&PHONE).await;
+    let dead = dead_tls().await;
+    let (on_a, status) = tokio::join!(a.register_tls(&PHONE, dead), async {
+        tokio::time::sleep(Duration::from_millis(3600)).await;
+        b.heartbeat("user", &on_b).await
+    });
+    assert_eq!(status, 204);
+    b.sign_out("user", &on_b).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(a.active().await, [on_a]);
+    assert!(b.active().await.is_empty());
+}
+
+// 1
+#[tokio::test]
+async fn removing_a_device_by_id_or_token_leaves_another_phone_of_the_user_alone() {
+    let (a, b) = pair().await;
+    let one = Phone {
+        token: "phone-one",
+        ..PHONE
+    };
+    let two = Phone {
+        token: "phone-two",
+        ..PHONE
+    };
+    // Each instance holds its phone from before there were notices.
+    a.down.store(true, Ordering::SeqCst);
+    b.down.store(true, Ordering::SeqCst);
+    let on_a = a.register(&one).await;
+    let on_b = b.register(&two).await;
+    a.db.raw("DELETE FROM peer_notices").await;
+    b.db.raw("DELETE FROM peer_notices").await;
+    a.down.store(false, Ordering::SeqCst);
+    b.down.store(false, Ordering::SeqCst);
+    tokio::time::sleep(MOVE).await;
+    b.sign_out("user", &on_b).await;
+    assert_eq!(b.pending_notices().await, 0, "by id tells nobody");
+
+    a.down.store(true, Ordering::SeqCst);
+    b.down.store(true, Ordering::SeqCst);
+    b.register(&two).await;
+    a.db.raw("DELETE FROM peer_notices").await;
+    b.db.raw("DELETE FROM peer_notices").await;
+    a.down.store(false, Ordering::SeqCst);
+    tokio::time::sleep(MOVE).await;
+    b.delete_by_token("user", "android", "phone-two").await;
+    settled(&b).await;
+    tokio::time::sleep(MOVE).await;
+    assert_eq!(a.active().await, [on_a]);
+}
+
+// 2
+#[tokio::test]
+async fn a_moved_notice_is_dropped_once_the_sender_no_longer_holds_the_device() {
+    let (a, b) = pair().await;
+    let on_b = b.register(&PHONE).await;
+    settled(&b).await;
+    tokio::time::sleep(MOVE).await;
+    b.down.store(true, Ordering::SeqCst);
+    let on_a = a.register(&PHONE).await;
+    a.sign_out("user", &on_a).await;
+    b.down.store(false, Ordering::SeqCst);
+    settled(&a).await;
+    tokio::time::sleep(MOVE).await;
+    assert_eq!(b.active().await, [on_b]);
+}
+
+// 3
+#[tokio::test]
+async fn the_contact_time_is_stamped_again_when_the_registration_completes() {
+    let a = lone(PushManager::new_noop()).await;
+    let dead = dead_tls().await;
+    let started = chrono::Utc::now().timestamp_millis();
+    let id = a.register_tls(&PHONE, dead).await;
+    let finished = chrono::Utc::now().timestamp_millis();
+    assert!(finished - started > 1000, "the PBX did not hang");
+    let contact = a.db.last_contact_ms(&id).await.unwrap().unwrap();
+    assert!(finished - contact < 500, "{}", finished - contact);
+}
+
+// 4
+#[tokio::test]
+async fn a_rollback_and_upgrade_again_keeps_what_the_old_build_registered() {
+    let dir = std::env::temp_dir().join(format!("gw-rollback-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let url = format!("sqlite:{}?mode=rwc", dir.join("g.db").display());
+    let (l, _) = listener().await;
+    let db = Database::connect(&url).await.unwrap();
+    let a = gateway(l, &[], db, PushManager::new_noop()).await;
+    let id = a.register(&PHONE).await;
+    a.lifecycle.stop();
+    // Contacted an hour ago by this build; the old build, which writes
+    // `updated_at` only, took a registration since.
+    a.db.raw("UPDATE devices SET last_contact_ms = last_contact_ms - 3600000")
+        .await;
+    a.db.raw("UPDATE devices SET updated_at = CURRENT_TIMESTAMP")
+        .await;
+    a.db.defer_retirement(&crate::db::PendingRetirement {
+        device_id: id.clone(),
+        effective_ms: Some(chrono::Utc::now().timestamp_millis() - 1_800_000),
+        dead_token: None,
+        second_look_ms: None,
+    })
+    .await
+    .unwrap();
+    let (l, _) = listener().await;
+    let db = Database::connect(&url).await.unwrap();
+    let again = gateway(l, &[], db, PushManager::new_noop()).await;
+    again.notice("user", 1_800_000, &PHONE).await;
+    until("the waiting removal is judged", async || {
+        again.db.pending_retirements().await.unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(again.active().await, [id]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// 5
+#[tokio::test]
+async fn a_receiver_whose_clock_stepped_forward_still_keeps_a_recent_contact() {
+    let a = lone(PushManager::new_noop()).await;
+    let id = a.register(&PHONE).await;
+    tokio::time::sleep(MOVE).await;
+    // As the database would read after a step of ten minutes.
+    a.db.raw("UPDATE devices SET last_contact_ms = last_contact_ms - 600000")
+        .await;
+    a.notice("user", 2000, &PHONE).await;
+    tokio::time::sleep(MOVE).await;
+    assert_eq!(a.active().await, [id]);
+}
+
+// 5
+#[tokio::test]
+async fn an_implausible_age_is_dropped_by_sender_and_receiver() {
+    let (a, b) = pair().await;
+    let id = a.register(&PHONE).await;
+    settled(&a).await;
+    a.db.raw("UPDATE devices SET last_contact_ms = 0").await;
+    a.lifecycle.forget_contacts();
+    a.notice("user", 26 * 3600 * 1000, &PHONE).await;
+    assert_eq!(a.active().await, [id]);
+
+    // The sender's clock went back: its notice is now in the future.
+    a.down.store(true, Ordering::SeqCst);
+    b.register(&PHONE).await;
+    b.db.raw("UPDATE peer_notices SET effective_ms = effective_ms + 600000, next_attempt_ms = 0")
+        .await;
+    until("dropped unsent", async || b.pending_notices().await == 0).await;
+}
+
+// 6
+#[tokio::test]
+async fn an_app_the_receiver_does_not_know_removes_nothing_by_sip_user() {
+    let (al, au) = listener().await;
+    let (bl, _) = listener().await;
+    let db = Database::connect_in_memory().await.unwrap();
+    let a = gateway(al, &[], db, PushManager::new_noop()).await;
+    let db = Database::connect_in_memory().await.unwrap();
+    let push = PushManager::new_noop().with_listed_app("com.example.other");
+    let b = gateway(bl, &[&au], db, push).await;
+    let phone = a.register(&PHONE).await;
+    tokio::time::sleep(MOVE).await;
+    b.register(&Phone {
+        token: "other-app",
+        bundle: Some("com.example.other"),
+        ..PHONE
+    })
+    .await;
+    settled(&b).await;
+    tokio::time::sleep(MOVE).await;
+    assert_eq!(a.active().await, [phone]);
+}
+
+// 6
+#[tokio::test]
+async fn an_app_the_sender_does_not_know_removes_nothing_by_sip_user() {
+    let (al, au) = listener().await;
+    let (bl, _) = listener().await;
+    let db = Database::connect_in_memory().await.unwrap();
+    let push = PushManager::new_noop().with_listed_app("com.example.other");
+    let a = gateway(al, &[], db, push).await;
+    let db = Database::connect_in_memory().await.unwrap();
+    let b = gateway(bl, &[&au], db, PushManager::new_noop()).await;
+    let phone = a.register(&PHONE).await;
+    tokio::time::sleep(MOVE).await;
+    b.register(&Phone {
+        token: "other-app",
+        bundle: Some("com.example.other"),
+        ..PHONE
+    })
+    .await;
+    settled(&b).await;
+    tokio::time::sleep(MOVE).await;
+    assert_eq!(a.active().await, [phone]);
+}
+
+// 7
+#[tokio::test]
+async fn heartbeats_of_one_user_do_not_wait_for_each_other() {
+    let a = lone(PushManager::new_noop().with_listed_app("com.example.other")).await;
+    let dead = dead_tls().await;
+    let mut ids = Vec::new();
+    for phone in [
+        PHONE,
+        Phone {
+            platform: "wearos",
+            token: "watch",
+            ..PHONE
+        },
+        Phone {
+            token: "other",
+            bundle: Some("com.example.other"),
+            ..PHONE
+        },
+    ] {
+        ids.push(a.register_tls(&phone, dead).await);
+    }
+    let started = Instant::now();
+    a.heartbeat("user", &ids[0]).await;
+    let one = started.elapsed();
+    let started = Instant::now();
+    tokio::join!(
+        a.heartbeat("user", &ids[0]),
+        a.heartbeat("user", &ids[1]),
+        a.heartbeat("user", &ids[2])
+    );
+    let three = started.elapsed();
+    assert!(three < one + one / 2, "one {one:?}, three {three:?}");
+}
+
+// 7
+#[tokio::test]
+async fn a_hanging_registration_does_not_stall_removals() {
+    let a = lone(PushManager::new_noop()).await;
+    let dead = dead_tls().await;
+    let slow = a.register_tls(&PHONE, dead).await;
+    let other = a
+        .register(&Phone {
+            user: "other",
+            ..PHONE
+        })
+        .await;
+    tokio::time::sleep(MOVE).await;
+    let heartbeat = tokio::spawn(
+        reqwest::Client::new()
+            .post(a.url(&format!("/v1/devices/{slow}/heartbeat")))
+            .bearer_auth(jwt("user"))
+            .send(),
+    );
+    tokio::time::sleep(MOVE).await;
+    let started = Instant::now();
+    // Newer than the heartbeat.
+    a.notice("user", 0, &PHONE).await;
+    a.notice("other", 0, &PHONE).await;
+    until("both removed", async || {
+        let active = a.active().await;
+        !active.contains(&slow) && !active.contains(&other)
+    })
+    .await;
+    assert!(started.elapsed() < Duration::from_secs(1));
+    heartbeat.abort();
+}
+
+// 8
+#[tokio::test]
+async fn a_phone_that_hangs_up_does_not_lose_the_notice() {
+    let (al, au) = listener().await;
+    let (bl, _) = listener().await;
+    let db = Database::connect_in_memory().await.unwrap();
+    let a = gateway(al, &[], db, PushManager::new_noop()).await;
+    let db = Database::connect_in_memory().await.unwrap();
+    let b = gateway(bl, &[&au], db, PushManager::new_noop()).await;
+    a.register(&PHONE).await;
+    tokio::time::sleep(MOVE).await;
+    let gave_up = b
+        .register_hanging(&PHONE, dead_tls().await)
+        .timeout(Duration::from_millis(300))
+        .send()
+        .await;
+    assert!(gave_up.is_err());
+    until("A is told all the same", async || {
+        a.active().await.is_empty()
+    })
+    .await;
+    assert_eq!(b.active().await.len(), 1);
+}
+
+// 9
+#[tokio::test]
+async fn a_device_kept_by_the_margin_is_looked_at_again() {
+    let a = lone(PushManager::new_noop()).await;
+    let id = a.register(&PHONE).await;
+    tokio::time::sleep(MARGIN / 2).await;
+    a.notice("user", 0, &PHONE).await;
+    assert_eq!(a.active().await, [id], "kept for now");
+    until("removed at the second look", async || {
+        a.active().await.is_empty()
+    })
+    .await;
+
+    let id = a.register(&PHONE).await;
+    tokio::time::sleep(MARGIN / 2).await;
+    a.notice("user", 0, &PHONE).await;
+    assert_eq!(a.heartbeat("user", &id).await, 204);
+    tokio::time::sleep(MOVE).await;
+    assert_eq!(a.active().await, [id], "heard from since");
+}
+
+// 7: the SIP side of a registration runs without the user's lock.
+#[tokio::test]
+async fn a_device_removed_while_it_registers_keeps_no_sip_registration() {
+    let a = lone(PushManager::new_noop()).await;
+    let request = a.register_hanging(&PHONE, dead_tls().await);
+    let registering = tokio::spawn(request.send());
+    until("the row is saved", async || a.active().await.len() == 1).await;
+    let id = a.active().await.remove(0);
+    a.sign_out("user", &id).await;
+    assert!(registering.await.unwrap().unwrap().status().is_success());
+    let status: serde_json::Value = reqwest::Client::new()
+        .get(a.url(&format!("/v1/devices/{id}")))
+        .bearer_auth(jwt("user"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["sip_status"], "unknown");
+    assert_eq!(status["active"], false);
+}
+
+// 1 and 5
+#[tokio::test]
+async fn an_instance_whose_clock_stepped_back_does_not_take_the_phone_from_its_peer() {
+    let (a, b) = pair().await;
+    let on_b = b.register(&PHONE).await;
+    settled(&b).await;
+    // B's clock steps back 10 minutes: what it stored is now in its future.
+    b.db.raw("UPDATE devices SET last_contact_ms = last_contact_ms + 600000")
+        .await;
+    tokio::time::sleep(MOVE).await;
+    // B cannot reach A for a moment.
+    a.down.store(true, Ordering::SeqCst);
+    let on_a = a.register(&PHONE).await;
+    b.sign_out("user", &on_b).await;
+    tokio::time::sleep(MOVE).await;
+    a.down.store(false, Ordering::SeqCst);
+    settled(&b).await;
+    tokio::time::sleep(MOVE).await;
+    assert_eq!(a.active().await, [on_a]);
+    assert!(b.active().await.is_empty());
 }

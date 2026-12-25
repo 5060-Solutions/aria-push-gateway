@@ -99,21 +99,29 @@ address = "10.8.0.2:443"              # optional: connect here, check TLS for th
 All instances must share `auth.secret`. A malformed entry stops the gateway at
 startup; with none, instances share nothing.
 
-- **What is told.** After a registration, and on both `DELETE` routes, the
-  instance sends `POST /v1/peer/retire` to each peer with a 60 s token of that
-  user. The peer matches devices by the same rules a registration uses (same
-  SIP user, keeping watches and other apps apart, or the same push token), for
-  that user only, and never passes the notice on.
+- **After a registration** the instance tells each peer the phone moved to it,
+  with `POST /v1/peer/retire` and a 60 s token of that user. The peer removes
+  that user's devices with the same push token, and those with the same SIP
+  user in the same app class (the main app, or one listed app, as both
+  instances see it; watches apart from phones). It sends this, and retries it,
+  only while it still holds that device itself.
+- **After `DELETE /v1/devices`** (the PBX, by platform and push token) it tells
+  each peer to remove the same push token, or a watch registered without one.
+  Nothing is matched by SIP user.
+- **`DELETE /v1/devices/{id}` tells nobody.** Apps also use it to remove the
+  registration they have just moved away from.
 - **What is kept.** A device whose phone registered or sent a heartbeat there
-  after the reported time, or up to 3 s before it, stays. The time travels as an
-  age, so the instances' clocks need not agree. A registration or `DELETE` by
-  platform and token speaks of the moment it happened; `DELETE /v1/devices/{id}`
-  speaks of the last time that device was heard from, so an app removing the
-  registration it just left never takes away the one it moved to.
+  after the reported time stays. One heard from up to 3 s before it is looked at
+  once more 3 s later, and removed only if it was heard from more than 1 s
+  before and not since. A notice older than 24 h is ignored. A notice is never
+  passed on.
 - **Calls.** A device with a ringing or live call is removed after it ends.
 - **A peer that is down.** Notices wait in the database and are retried, backing
   off to every 5 minutes, for 24 hours. A newer notice about the same phone
-  replaces the older, and one from the peer cancels ours that is older.
+  replaces the older, and a peer's cancels our older one.
+- **Clocks.** Keep the instances within about a minute of each other (run NTP):
+  the peer's token lives 60 s, with 60 s of leeway. The time of a move travels
+  as an age, so smaller differences do not matter.
 
 ### Dead push tokens
 
@@ -942,7 +950,7 @@ keep them confidential.
 
 `POST /v1/peer/retire` is for other gateway instances (see
 [One phone, one device](#one-phone-one-device)):
-`{"age_ms", "platform", "push_token", "bundle_id", "sip_username"}`, answered
+`{"age_ms", "kind": "moved" | "removed", "platform", "push_token", "app", "bundle_id", "sip_username"}`, answered
 `204`. It acts only on the token's own user.
 
 ### Health

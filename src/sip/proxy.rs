@@ -931,19 +931,18 @@ impl SipProxyManager {
         });
     }
 
-    /// Unregister a device (send REGISTER with Expires: 0).
-    pub async fn unregister_device(&self, device_id: &str) -> anyhow::Result<()> {
-        let reg = {
-            let regs = self.registrations.read().await;
-            regs.get(device_id).cloned()
-        };
-
-        if let Some(reg) = reg {
-            self.registrations.write().await.remove(device_id);
-            Self::retire(&reg).await;
+    /// Unregister a device (send REGISTER with Expires: 0) without waiting
+    /// on the network: the registration is gone when this returns, and the
+    /// REGISTER is sent in the background. A registration made afterwards is
+    /// not touched.
+    pub async fn unregister_device(&self, device_id: &str) {
+        let removed = self.registrations.write().await.remove(device_id);
+        if let Some(reg) = removed {
+            // Before returning: no refresh may start once the caller has been
+            // told the registration is gone.
+            reg.write().await.unregistering = true;
+            tokio::spawn(async move { Self::retire(&reg).await });
         }
-
-        Ok(())
     }
 
     /// Get registration status for a device.
@@ -2804,10 +2803,19 @@ Content-Length: 0\r\n\r\n";
         assert!(seen.iter().all(|(m, _)| expires(m) == "3600"));
         let gw = seen[0].1;
 
-        mgr.unregister_device("dev1").await.unwrap();
+        mgr.unregister_device("dev1").await;
         let after = registrar_traffic(&pbx, 600).await;
-        assert_eq!(after.len(), 1, "only the unregister may follow: {after:?}");
-        assert_eq!(expires(&after[0].0), "0");
+        // A refresh sent just before may still have been unread.
+        let (last, earlier) = after.split_last().expect("no unregister");
+        assert_eq!(
+            expires(&last.0),
+            "0",
+            "only the unregister may follow: {after:?}"
+        );
+        assert!(
+            earlier.len() <= 1 && earlier.iter().all(|(m, _)| expires(m) == "3600"),
+            "only the unregister may follow: {after:?}"
+        );
         assert_eq!(mgr.get_status("dev1").await, None);
 
         // The receive loop is gone: nothing answers on the old socket.

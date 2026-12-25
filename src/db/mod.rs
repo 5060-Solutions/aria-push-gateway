@@ -33,8 +33,9 @@ pub struct PeerNotice {
     pub notice: String,
     /// When what it reports happened, on this instance's clock.
     pub effective_ms: i64,
-    /// When it was queued.
-    pub created_ms: i64,
+    /// The device a "moved here" notice is about: it is sent only while this
+    /// instance holds it. `None` for a removal.
+    pub device_id: Option<String>,
     pub attempts: i64,
 }
 
@@ -47,6 +48,9 @@ pub struct PendingRetirement {
     pub effective_ms: Option<i64>,
     /// The refused push token; `None` when the phone moved.
     pub dead_token: Option<String>,
+    /// Set when the phone was heard from too close to `effective_ms` to tell
+    /// which came first: when to look again.
+    pub second_look_ms: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -303,19 +307,14 @@ impl Database {
 
         // Added with peer notices and token checks. A row from before them
         // was last heard from when it was last written.
-        for (column, statements) in [
+        for (column, alter) in [
             (
                 "last_contact_ms",
-                [
-                    "ALTER TABLE devices ADD COLUMN last_contact_ms INTEGER",
-                    "UPDATE devices SET last_contact_ms = \
-                     CAST(strftime('%s', updated_at) AS INTEGER) * 1000",
-                ]
-                .as_slice(),
+                "ALTER TABLE devices ADD COLUMN last_contact_ms INTEGER",
             ),
             (
                 "token_check_due_ms",
-                ["ALTER TABLE devices ADD COLUMN token_check_due_ms INTEGER"].as_slice(),
+                "ALTER TABLE devices ADD COLUMN token_check_due_ms INTEGER",
             ),
         ] {
             let present: i64 = sqlx::query_scalar(
@@ -325,13 +324,17 @@ impl Database {
             .fetch_one(pool)
             .await?;
             if present == 0 {
-                let mut tx = pool.begin().await?;
-                for &sql in statements {
-                    sqlx::query(sql).execute(&mut *tx).await?;
-                }
-                tx.commit().await?;
+                sqlx::query(alter).execute(pool).await?;
             }
         }
+        // On every start, not only the first: a build without the column (a
+        // rollback) writes `updated_at` alone.
+        sqlx::query(
+            "UPDATE devices SET last_contact_ms = MAX(COALESCE(last_contact_ms, 0), \
+             COALESCE(CAST(strftime('%s', updated_at) AS INTEGER) * 1000, 0))",
+        )
+        .execute(pool)
+        .await?;
 
         for sql in [
             "CREATE TABLE IF NOT EXISTS peer_notices (
@@ -341,7 +344,7 @@ impl Database {
                 device_key TEXT NOT NULL,
                 notice TEXT NOT NULL,
                 effective_ms INTEGER NOT NULL,
-                created_ms INTEGER NOT NULL,
+                device_id TEXT,
                 attempts INTEGER NOT NULL DEFAULT 0,
                 next_attempt_ms INTEGER NOT NULL,
                 UNIQUE(peer, user_id, device_key)
@@ -351,6 +354,7 @@ impl Database {
                 reason TEXT NOT NULL,
                 effective_ms INTEGER,
                 dead_token TEXT,
+                second_look_ms INTEGER,
                 PRIMARY KEY (device_id, reason)
             )",
         ] {
@@ -713,15 +717,17 @@ impl Database {
         device_key: &str,
         notice: &str,
         effective_ms: i64,
+        device_id: Option<&str>,
     ) -> anyhow::Result<()> {
         let now = Utc::now().timestamp_millis();
         sqlx::query(
             "INSERT INTO peer_notices (id, peer, user_id, device_key, notice, effective_ms, \
-                created_ms, next_attempt_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+                next_attempt_ms, device_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT(peer, user_id, device_key) DO UPDATE SET \
                 id = excluded.id, notice = excluded.notice, \
-                effective_ms = excluded.effective_ms, created_ms = excluded.created_ms, \
-                attempts = 0, next_attempt_ms = excluded.next_attempt_ms \
+                effective_ms = excluded.effective_ms, \
+                attempts = 0, next_attempt_ms = excluded.next_attempt_ms, \
+                device_id = excluded.device_id \
              WHERE excluded.effective_ms >= peer_notices.effective_ms",
         )
         .bind(uuid::Uuid::new_v4().to_string())
@@ -731,7 +737,7 @@ impl Database {
         .bind(notice)
         .bind(effective_ms)
         .bind(now)
-        .bind(now)
+        .bind(device_id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -795,10 +801,16 @@ impl Database {
         Ok(())
     }
 
+    /// Run `sql` as written (tests: what an older build or a clock step left).
+    #[cfg(test)]
+    pub async fn raw(&self, sql: &'static str) {
+        sqlx::query(sql).execute(&self.pool).await.unwrap();
+    }
+
     /// Make every queued notice `by` older (tests).
     #[cfg(test)]
     pub async fn age_peer_notices(&self, by: std::time::Duration) -> anyhow::Result<()> {
-        sqlx::query("UPDATE peer_notices SET created_ms = created_ms - ?, next_attempt_ms = 0")
+        sqlx::query("UPDATE peer_notices SET effective_ms = effective_ms - ?, next_attempt_ms = 0")
             .bind(i64::try_from(by.as_millis())?)
             .execute(&self.pool)
             .await?;
@@ -809,40 +821,47 @@ impl Database {
     pub async fn defer_retirement(&self, pending: &PendingRetirement) -> anyhow::Result<()> {
         let reason = if pending.dead_token.is_some() {
             "dead_token"
+        } else if pending.second_look_ms.is_some() {
+            "second_look"
         } else {
             "moved"
         };
         sqlx::query(
-            "INSERT INTO pending_retirements (device_id, reason, effective_ms, dead_token) \
-             VALUES (?, ?, ?, ?) ON CONFLICT(device_id, reason) DO UPDATE SET \
+            "INSERT INTO pending_retirements \
+                (device_id, reason, effective_ms, dead_token, second_look_ms) \
+             VALUES (?, ?, ?, ?, ?) ON CONFLICT(device_id, reason) DO UPDATE SET \
                 effective_ms = MAX(excluded.effective_ms, pending_retirements.effective_ms), \
-                dead_token = excluded.dead_token",
+                dead_token = excluded.dead_token, \
+                second_look_ms = excluded.second_look_ms",
         )
         .bind(&pending.device_id)
         .bind(reason)
         .bind(pending.effective_ms)
         .bind(&pending.dead_token)
+        .bind(pending.second_look_ms)
         .execute(&self.pool)
         .await?;
         Ok(())
     }
 
     pub async fn pending_retirements(&self) -> anyhow::Result<Vec<PendingRetirement>> {
-        Ok(
-            sqlx::query_as("SELECT device_id, effective_ms, dead_token FROM pending_retirements")
-                .fetch_all(&self.pool)
-                .await?,
+        Ok(sqlx::query_as(
+            "SELECT device_id, effective_ms, dead_token, second_look_ms \
+                 FROM pending_retirements",
         )
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub async fn drop_retirement(&self, pending: &PendingRetirement) -> anyhow::Result<()> {
         sqlx::query(
             "DELETE FROM pending_retirements WHERE device_id = ? \
-             AND effective_ms IS ? AND dead_token IS ?",
+             AND effective_ms IS ? AND dead_token IS ? AND second_look_ms IS ?",
         )
         .bind(&pending.device_id)
         .bind(pending.effective_ms)
         .bind(&pending.dead_token)
+        .bind(pending.second_look_ms)
         .execute(&self.pool)
         .await?;
         Ok(())

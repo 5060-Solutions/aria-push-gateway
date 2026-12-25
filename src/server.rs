@@ -17,7 +17,7 @@ use crate::handoff::{
     self, AcceptError, CallOwner, HandoffManager, MediaUpdateError, TransferError,
 };
 use crate::lifecycle::Lifecycle;
-use crate::peers::{Notice, WireNotice, NOTICE_PATH};
+use crate::peers::{Kind, Notice, WireNotice, NOTICE_PATH};
 use crate::push::PushManager;
 use crate::sip::proxy::{is_valid_client_ref, is_valid_pull, OriginateOptions, OriginateRefusal};
 use crate::sip::{validate, SipProxyManager};
@@ -476,9 +476,28 @@ async fn register_device(
     auth: AuthUser,
     body: Result<Json<RegisterDeviceRequest>, JsonRejection>,
 ) -> Result<Json<RegisterDeviceResponse>, RegisterError> {
+    let arrived = chrono::Utc::now();
     let Json(mut req) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
     validate_registration(&mut req)?;
-    let _guard = state.lifecycle.lock_user(&auth.user_id).await;
+    // In a task of its own: a phone that drops the connection half way must
+    // not leave the registration, or what the peers are told, half done.
+    tokio::spawn(register(state, auth, req, arrived))
+        .await
+        .map_err(|e| {
+            tracing::error!("Registration task failed: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
+}
+
+/// Register `req`'s device for `auth`; the request arrived at `arrived`.
+async fn register(
+    state: AppState,
+    auth: AuthUser,
+    req: RegisterDeviceRequest,
+    arrived: chrono::DateTime<chrono::Utc>,
+) -> Result<Json<RegisterDeviceResponse>, RegisterError> {
+    let mut req = req;
+    let guard = state.lifecycle.lock_user(&auth.user_id).await;
     // A phone keeps its device id, and so its `+sip.instance`, across
     // registrations: each start of the app would otherwise leave one more
     // device at the PBX until its binding expired.
@@ -611,6 +630,9 @@ async fn register_device(
 
     // Register for push notifications
     state.push_manager.register_device(record.clone()).await;
+    state.lifecycle.seen(&device_id);
+    // The network is not waited for with the lock held.
+    drop(guard);
 
     // Start SIP proxy registration
     let sip_config = record.sip_config();
@@ -628,15 +650,32 @@ async fn register_device(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
-    // This instance has the phone now; the others should let it go.
-    state
-        .lifecycle
-        .announce(
-            &record.user_id,
-            &notice_of(&record),
-            record.updated_at.timestamp_millis(),
-        )
-        .await;
+    let _guard = state.lifecycle.lock_user(&record.user_id).await;
+    if registered_still_wanted(&state, &device_id).await? {
+        // This instance has the phone now; the others should let it go. The
+        // time told is when the phone asked: what it did elsewhere since
+        // then counts as later.
+        let app = record
+            .bundle_id
+            .clone()
+            .filter(|b| state.push_manager.app_ids().contains(b));
+        state
+            .lifecycle
+            .announce(
+                &record.user_id,
+                &Notice {
+                    kind: Kind::Moved,
+                    platform: record.platform.clone(),
+                    push_token: record.push_token.clone(),
+                    app: app.unwrap_or_default(),
+                    bundle_id: record.bundle_id.clone().unwrap_or_default(),
+                    sip_username: Some(record.sip_username.clone()),
+                },
+                arrived.timestamp_millis(),
+                Some(&device_id),
+            )
+            .await;
+    }
 
     Ok(Json(RegisterDeviceResponse {
         device_id,
@@ -644,14 +683,27 @@ async fn register_device(
     }))
 }
 
-/// What a peer needs to find its copies of `device`.
-fn notice_of(device: &DeviceRecord) -> Notice {
-    Notice {
-        platform: device.platform.clone(),
-        push_token: device.push_token.clone(),
-        bundle_id: device.bundle_id.clone(),
-        sip_username: Some(device.sip_username.clone()),
+/// After a SIP registration made without the user's lock, which is now held
+/// again: stamp the phone's contact if the device is still wanted, and end the
+/// SIP registration if it was removed meanwhile.
+async fn registered_still_wanted(state: &AppState, device_id: &str) -> Result<bool, StatusCode> {
+    let active = state
+        .db
+        .get_device(device_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .is_some_and(|d| d.active);
+    if active {
+        state
+            .db
+            .touch_device(device_id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        state.lifecycle.seen(device_id);
+    } else {
+        state.sip_proxy.unregister_device(device_id).await;
     }
+    Ok(active)
 }
 
 /// Whether this gateway can ring an app of `[push.apps]`:
@@ -705,25 +757,15 @@ async fn unregister_device(
     Path(id): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
     let _guard = state.lifecycle.lock_user(&auth.user_id).await;
-    let device = owned_device(&state, &auth, &id).await?;
-    // A peer keeps what the phone has used since it was last here: an app
-    // that moved removes the registration it left behind with this too.
-    let last_contact = state
-        .db
-        .last_contact_ms(&id)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    owned_device(&state, &auth, &id).await?;
+    // Peers are not told: an app that moved removes the registration it left
+    // behind with this, which looks no different from a sign-out. The PBX's
+    // `DELETE /v1/devices` is what tells them of one.
     state
         .lifecycle
-        .retire(&id, "signed out")
+        .retire(&id, "removed by the app")
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if let Some(last_contact) = last_contact {
-        state
-            .lifecycle
-            .announce(&auth.user_id, &notice_of(&device), last_contact)
-            .await;
-    }
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -779,9 +821,11 @@ async fn unregister_devices(
     // Also with nothing to remove here: the phone may be registered on a
     // peer.
     let notice = Notice {
+        kind: Kind::Removed,
         platform: req.platform,
         push_token: token.unwrap_or_default().to_string(),
-        bundle_id: None,
+        app: String::new(),
+        bundle_id: String::new(),
         sip_username: None,
     };
     state
@@ -790,6 +834,7 @@ async fn unregister_devices(
             &auth.user_id,
             &notice,
             chrono::Utc::now().timestamp_millis(),
+            None,
         )
         .await;
     Ok(Json(UnregisterDevicesResponse { removed: ids }))
@@ -805,7 +850,7 @@ async fn device_heartbeat(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
-    let _guard = state.lifecycle.lock_user(&auth.user_id).await;
+    let guard = state.lifecycle.lock_user(&auth.user_id).await;
     let device = owned_device(&state, &auth, &id).await?;
 
     if !device.active {
@@ -816,6 +861,8 @@ async fn device_heartbeat(
 
     // The phone is here, whatever becomes of the REGISTER.
     let _ = state.db.touch_device(&id).await;
+    state.lifecycle.seen(&id);
+    drop(guard);
 
     // Force SIP re-registration with fresh socket
     let sip_config = device.sip_config();
@@ -831,6 +878,11 @@ async fn device_heartbeat(
     {
         tracing::warn!(device_id = %id, %e, "heartbeat SIP re-registration failed");
         return Err(StatusCode::BAD_GATEWAY);
+    }
+
+    let _guard = state.lifecycle.lock_user(&auth.user_id).await;
+    if !registered_still_wanted(&state, &id).await? {
+        return Err(StatusCode::GONE);
     }
 
     Ok(StatusCode::NO_CONTENT)
@@ -852,7 +904,11 @@ async fn peer_retire(
     let notice = &wire.notice;
     let watch = matches!(notice.platform.as_str(), "watchos" | "wearos");
     let known = watch || matches!(notice.platform.as_str(), "ios" | "android");
-    if !known || (notice.sip_username.is_none() && notice.push_token.is_empty() && !watch) {
+    let named = match notice.kind {
+        Kind::Moved => notice.sip_username.is_some(),
+        Kind::Removed => !notice.push_token.is_empty() || watch,
+    };
+    if !known || !named {
         return Err(StatusCode::BAD_REQUEST);
     }
     state
