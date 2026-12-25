@@ -317,6 +317,16 @@ async fn until(what: &str, mut check: impl AsyncFnMut() -> bool) {
     }
 }
 
+/// Wait until every queued notice was tried and refused, so that none is on
+/// its way.
+async fn refused(gateway: &Gateway) {
+    until("the notices are refused", async || {
+        let notices = gateway.db.list_peer_notices().await.unwrap();
+        notices.iter().all(|n| n.attempts > 0)
+    })
+    .await;
+}
+
 async fn settled(gateway: &Gateway) {
     until("notices delivered", async || {
         gateway.pending_notices().await == 0
@@ -971,6 +981,8 @@ async fn removing_a_device_by_id_or_token_leaves_another_phone_of_the_user_alone
     b.down.store(true, Ordering::SeqCst);
     let on_a = a.register(&one).await;
     let on_b = b.register(&two).await;
+    refused(&a).await;
+    refused(&b).await;
     a.db.raw("DELETE FROM peer_notices").await;
     b.db.raw("DELETE FROM peer_notices").await;
     a.down.store(false, Ordering::SeqCst);
@@ -982,6 +994,7 @@ async fn removing_a_device_by_id_or_token_leaves_another_phone_of_the_user_alone
     a.down.store(true, Ordering::SeqCst);
     b.down.store(true, Ordering::SeqCst);
     b.register(&two).await;
+    refused(&b).await;
     a.db.raw("DELETE FROM peer_notices").await;
     b.db.raw("DELETE FROM peer_notices").await;
     a.down.store(false, Ordering::SeqCst);

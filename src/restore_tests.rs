@@ -771,7 +771,13 @@ async fn a_crash_during_a_media_update_restores_the_offered_session() {
         PBX_SDP,
     );
     pbx.send(call.gateway, &refresh).await;
-    let (ok, _) = pbx.next("SIP/2.0 200").await;
+    // The answer to the first INVITE may come again before it.
+    let ok = loop {
+        let (ok, _) = pbx.next("SIP/2.0 200").await;
+        if ok.contains("CSeq: 901 INVITE") {
+            break ok;
+        }
+    };
     assert!(ok.contains("m=audio 4002"), "{ok}");
     gateway.kill().await;
 }
