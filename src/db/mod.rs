@@ -48,9 +48,6 @@ pub struct PendingRetirement {
     pub effective_ms: Option<i64>,
     /// The refused push token; `None` when the phone moved.
     pub dead_token: Option<String>,
-    /// Set when the phone was heard from too close to `effective_ms` to tell
-    /// which came first: when to look again.
-    pub second_look_ms: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -354,7 +351,6 @@ impl Database {
                 reason TEXT NOT NULL,
                 effective_ms INTEGER,
                 dead_token TEXT,
-                second_look_ms INTEGER,
                 PRIMARY KEY (device_id, reason)
             )",
         ] {
@@ -770,6 +766,16 @@ impl Database {
         Ok(())
     }
 
+    /// Look at a notice again at `next_attempt_ms`; it was not tried.
+    pub async fn postpone_peer_notice(&self, id: &str, next_attempt_ms: i64) -> anyhow::Result<()> {
+        sqlx::query("UPDATE peer_notices SET next_attempt_ms = ? WHERE id = ?")
+            .bind(next_attempt_ms)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn retry_peer_notice(&self, id: &str, next_attempt_ms: i64) -> anyhow::Result<()> {
         sqlx::query(
             "UPDATE peer_notices SET attempts = attempts + 1, next_attempt_ms = ? WHERE id = ?",
@@ -821,24 +827,20 @@ impl Database {
     pub async fn defer_retirement(&self, pending: &PendingRetirement) -> anyhow::Result<()> {
         let reason = if pending.dead_token.is_some() {
             "dead_token"
-        } else if pending.second_look_ms.is_some() {
-            "second_look"
         } else {
             "moved"
         };
         sqlx::query(
             "INSERT INTO pending_retirements \
-                (device_id, reason, effective_ms, dead_token, second_look_ms) \
-             VALUES (?, ?, ?, ?, ?) ON CONFLICT(device_id, reason) DO UPDATE SET \
+                (device_id, reason, effective_ms, dead_token) \
+             VALUES (?, ?, ?, ?) ON CONFLICT(device_id, reason) DO UPDATE SET \
                 effective_ms = MAX(excluded.effective_ms, pending_retirements.effective_ms), \
-                dead_token = excluded.dead_token, \
-                second_look_ms = excluded.second_look_ms",
+                dead_token = excluded.dead_token",
         )
         .bind(&pending.device_id)
         .bind(reason)
         .bind(pending.effective_ms)
         .bind(&pending.dead_token)
-        .bind(pending.second_look_ms)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -846,7 +848,7 @@ impl Database {
 
     pub async fn pending_retirements(&self) -> anyhow::Result<Vec<PendingRetirement>> {
         Ok(sqlx::query_as(
-            "SELECT device_id, effective_ms, dead_token, second_look_ms \
+            "SELECT device_id, effective_ms, dead_token \
                  FROM pending_retirements",
         )
         .fetch_all(&self.pool)
@@ -856,12 +858,11 @@ impl Database {
     pub async fn drop_retirement(&self, pending: &PendingRetirement) -> anyhow::Result<()> {
         sqlx::query(
             "DELETE FROM pending_retirements WHERE device_id = ? \
-             AND effective_ms IS ? AND dead_token IS ? AND second_look_ms IS ?",
+             AND effective_ms IS ? AND dead_token IS ?",
         )
         .bind(&pending.device_id)
         .bind(pending.effective_ms)
         .bind(&pending.dead_token)
-        .bind(pending.second_look_ms)
         .execute(&self.pool)
         .await?;
         Ok(())

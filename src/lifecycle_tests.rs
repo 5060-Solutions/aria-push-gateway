@@ -19,6 +19,7 @@ use crate::lifecycle::{Lifecycle, Timing};
 use crate::peers::{Peer, NOTICE_PATH};
 use crate::push::mock::{manager_of, MockApns, MockFcm};
 use crate::push::{test_device, Alert, IncomingCallExtras, PushManager};
+use crate::sip::message;
 use crate::sip::proxy::ProxyRegistration;
 use crate::sip::SipProxyManager;
 
@@ -34,13 +35,35 @@ fn timing() -> Timing {
     }
 }
 
-/// A PBX that takes REGISTERs and says nothing.
+/// A PBX that answers every REGISTER with 200.
 async fn pbx() -> u16 {
+    gated_pbx(Arc::new(AtomicBool::new(true))).await
+}
+
+/// A PBX that answers REGISTER once `open` is set; until then it holds them.
+async fn gated_pbx(open: Arc<AtomicBool>) -> u16 {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let port = socket.local_addr().unwrap().port();
     tokio::spawn(async move {
         let mut buf = vec![0u8; 65535];
-        while socket.recv_from(&mut buf).await.is_ok() {}
+        let mut held = Vec::new();
+        loop {
+            let wait = Duration::from_millis(20);
+            if let Ok(Ok((len, from))) =
+                tokio::time::timeout(wait, socket.recv_from(&mut buf)).await
+            {
+                let text = String::from_utf8_lossy(&buf[..len]).to_string();
+                if text.starts_with("REGISTER ") {
+                    held.push((text, from));
+                }
+            }
+            if open.load(Ordering::SeqCst) {
+                for (text, from) in held.drain(..) {
+                    let ok = message::build_simple_response(&text, 200, "OK").unwrap();
+                    socket.send_to(ok.as_bytes(), from).await.unwrap();
+                }
+            }
+        }
     });
     port
 }
@@ -607,6 +630,16 @@ async fn a_pending_notice_survives_a_restart_and_is_given_up_after_a_day() {
         PushManager::new_noop(),
     )
     .await;
+    // As `main` does with the saved devices.
+    for device in second.db.list_active_devices().await.unwrap() {
+        let (push, handoff) = (second.push.clone(), second.handoff.clone());
+        second
+            .lifecycle
+            .sip_proxy
+            .register_device(device.id.clone(), device.sip_config(), push, handoff)
+            .await
+            .unwrap();
+    }
     until("delivered after the restart", async || {
         peer.active().await.is_empty()
     })
@@ -1009,7 +1042,6 @@ async fn a_rollback_and_upgrade_again_keeps_what_the_old_build_registered() {
         device_id: id.clone(),
         effective_ms: Some(chrono::Utc::now().timestamp_millis() - 1_800_000),
         dead_token: None,
-        second_look_ms: None,
     })
     .await
     .unwrap();
@@ -1188,32 +1220,15 @@ async fn a_phone_that_hangs_up_does_not_lose_the_notice() {
         .send()
         .await;
     assert!(gave_up.is_err());
-    until("A is told all the same", async || {
-        a.active().await.is_empty()
+    until("the notice is queued", async || {
+        b.pending_notices().await == 1
     })
     .await;
-    assert_eq!(b.active().await.len(), 1);
-}
-
-// 9
-#[tokio::test]
-async fn a_device_kept_by_the_margin_is_looked_at_again() {
-    let a = lone(PushManager::new_noop()).await;
-    let id = a.register(&PHONE).await;
-    tokio::time::sleep(MARGIN / 2).await;
-    a.notice("user", 0, &PHONE).await;
-    assert_eq!(a.active().await, [id], "kept for now");
-    until("removed at the second look", async || {
-        a.active().await.is_empty()
-    })
-    .await;
-
-    let id = a.register(&PHONE).await;
-    tokio::time::sleep(MARGIN / 2).await;
-    a.notice("user", 0, &PHONE).await;
-    assert_eq!(a.heartbeat("user", &id).await, 204);
     tokio::time::sleep(MOVE).await;
-    assert_eq!(a.active().await, [id], "heard from since");
+    // It waits: B has no registration yet.
+    assert_eq!(b.pending_notices().await, 1);
+    assert_eq!(a.active().await.len(), 1);
+    assert_eq!(b.active().await.len(), 1);
 }
 
 // 7: the SIP side of a registration runs without the user's lock.
@@ -1259,4 +1274,27 @@ async fn an_instance_whose_clock_stepped_back_does_not_take_the_phone_from_its_p
     tokio::time::sleep(MOVE).await;
     assert_eq!(a.active().await, [on_a]);
     assert!(b.active().await.is_empty());
+}
+
+#[tokio::test]
+async fn the_old_copy_goes_only_once_the_new_one_has_registered() {
+    let (al, au) = listener().await;
+    let (bl, _) = listener().await;
+    let db = Database::connect_in_memory().await.unwrap();
+    let a = gateway(al, &[], db, PushManager::new_noop()).await;
+    let db = Database::connect_in_memory().await.unwrap();
+    let mut b = gateway(bl, &[&au], db, PushManager::new_noop()).await;
+    let open = Arc::new(AtomicBool::new(false));
+    b.pbx = gated_pbx(open.clone()).await;
+    let old = a.register(&PHONE).await;
+    tokio::time::sleep(MOVE).await;
+    b.register(&PHONE).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(a.active().await, [old], "B cannot ring the phone yet");
+    assert_eq!(b.pending_notices().await, 1);
+
+    open.store(true, Ordering::SeqCst);
+    let registered = Instant::now();
+    until("A lets go", async || a.active().await.is_empty()).await;
+    assert!(registered.elapsed() < Duration::from_secs(1));
 }

@@ -104,16 +104,16 @@ startup; with none, instances share nothing.
   that user's devices with the same push token, and those with the same SIP
   user in the same app class (the main app, or one listed app, as both
   instances see it; watches apart from phones). It sends this, and retries it,
-  only while it still holds that device itself.
+  only while it still holds that device itself, and not before the PBX has
+  accepted its registration: until then the peer's copy may be the only one
+  that rings.
 - **After `DELETE /v1/devices`** (the PBX, by platform and push token) it tells
   each peer to remove the same push token, or a watch registered without one.
   Nothing is matched by SIP user.
 - **`DELETE /v1/devices/{id}` tells nobody.** Apps also use it to remove the
   registration they have just moved away from.
 - **What is kept.** A device whose phone registered or sent a heartbeat there
-  after the reported time stays. One heard from up to 3 s before it is looked at
-  once more 3 s later, and removed only if it was heard from more than 1 s
-  before and not since. A notice older than 24 h is ignored. A notice is never
+  after the reported time, or up to 3 s before it, stays. A notice older than 24 h is ignored. A notice is never
   passed on.
 - **Calls.** A device with a ringing or live call is removed after it ends.
 - **A peer that is down.** Notices wait in the database and are retried, backing

@@ -26,6 +26,9 @@ use crate::sip::SipProxyManager;
 const NOTICE_LIFETIME: Duration = Duration::from_secs(24 * 3600);
 /// Longest wait between two attempts to deliver a notice.
 const MAX_BACKOFF_SECS: i64 = 300;
+/// How soon a "moved here" notice is looked at again while the device is not
+/// registered at the PBX from here.
+const NOT_REGISTERED_WAIT_MS: i64 = 500;
 /// How often each Android push token is checked.
 const TOKEN_CHECK_PERIOD: Duration = Duration::from_secs(24 * 3600);
 /// How often the checks that have come due are run.
@@ -190,15 +193,11 @@ impl Lifecycle {
         locked(&self.contacts).insert(device_id.to_string(), now);
     }
 
-    /// Whether `device_id`'s phone was heard from after the time `pending`
-    /// speaks of, `slack` allowing for that time being read late. Unknown
-    /// means it was.
-    async fn heard_since(
-        &self,
-        device_id: &str,
-        effective_ms: i64,
-        slack: Duration,
-    ) -> anyhow::Result<bool> {
+    /// Whether `device_id`'s phone was heard from after `effective_ms`, the
+    /// time a notice speaks of, or within the margin before it. Unknown means
+    /// it was.
+    async fn heard_since(&self, device_id: &str, effective_ms: i64) -> anyhow::Result<bool> {
+        let margin = millis(self.timing.margin);
         let contact = locked(&self.contacts).get(device_id).copied();
         if let Some(contact) = contact {
             let noticed = locked(&self.noticed)
@@ -206,18 +205,13 @@ impl Lifecycle {
                 .copied();
             // A notice from before this process is older than anything it
             // has heard.
-            return Ok(noticed.is_none_or(|at| contact.saturating_add(millis(slack)) >= at));
+            return Ok(noticed.is_none_or(|at| contact.saturating_add(margin) >= at));
         }
         Ok(self
             .db
             .last_contact_ms(device_id)
             .await?
-            .is_none_or(|contact| contact.saturating_add(millis(slack)) >= effective_ms))
-    }
-
-    /// How late a notice's time may be read when it is judged a second time.
-    fn second_slack(&self) -> Duration {
-        self.timing.margin / 3
+            .is_none_or(|contact| contact.saturating_add(margin) >= effective_ms))
     }
 
     /// Hold while changing `user_id`'s devices.
@@ -252,12 +246,7 @@ impl Lifecycle {
         let Some(effective) = pending.effective_ms else {
             return Ok(false);
         };
-        let slack = if pending.second_look_ms.is_some() {
-            self.second_slack()
-        } else {
-            self.timing.margin
-        };
-        Ok(!self.heard_since(&device.id, effective, slack).await?)
+        Ok(!self.heard_since(&device.id, effective).await?)
     }
 
     async fn drop_pending(&self, pending: &PendingRetirement) -> anyhow::Result<()> {
@@ -271,9 +260,6 @@ impl Lifecycle {
     /// otherwise keep the removal for later, or drop it. The user's lock is
     /// held by the caller.
     async fn retire_when_idle(&self, pending: PendingRetirement) -> anyhow::Result<()> {
-        if pending.second_look_ms.is_some_and(|at| now_ms() < at) {
-            return self.db.defer_retirement(&pending).await;
-        }
         let device = self.db.get_device(&pending.device_id).await?;
         let Some(device) = device.filter(|d| d.active) else {
             return self.drop_pending(&pending).await;
@@ -331,7 +317,6 @@ impl Lifecycle {
                 device_id: dead.device_id.clone(),
                 effective_ms: None,
                 dead_token: Some(dead.token.clone()),
-                second_look_ms: None,
             })
             .await
         };
@@ -411,27 +396,11 @@ impl Lifecycle {
                 (device_id.clone(), effective),
                 arrived_monotonic.saturating_sub(age),
             );
-            let mut pending = PendingRetirement {
+            let pending = PendingRetirement {
                 device_id,
                 effective_ms: Some(effective),
                 dead_token: None,
-                second_look_ms: None,
             };
-            if self
-                .heard_since(&pending.device_id, effective, self.timing.margin)
-                .await?
-            {
-                // Within the margin the order is unsure: look once more when
-                // it has passed, and act if nothing was heard since.
-                if self
-                    .heard_since(&pending.device_id, effective, self.second_slack())
-                    .await?
-                {
-                    self.drop_pending(&pending).await?;
-                    continue;
-                }
-                pending.second_look_ms = Some(now_ms().saturating_add(millis(self.timing.margin)));
-            }
             self.retire_when_idle(pending).await?;
         }
         Ok(())
@@ -499,12 +468,14 @@ impl Lifecycle {
             let peer = self.peers.iter().find(|p| p.url == row.peer).cloned();
             let secret = self.jwt_secret.clone();
             let db = self.db.clone();
+            let sip_proxy = Arc::clone(&self.sip_proxy);
             // How long this process has had the notice says how old it is at
             // least, should the clock have gone back since.
             let held = locked(&self.queued_at)
                 .get(&(row.user_id.clone(), row.effective_ms))
                 .map(|at| self.monotonic_ms().saturating_sub(*at));
-            deliveries.spawn(async move { deliver(db, peer, &secret, row, held).await });
+            deliveries
+                .spawn(async move { deliver(db, &sip_proxy, peer, &secret, row, held).await });
         }
         while deliveries.join_next().await.is_some() {}
     }
@@ -563,6 +534,7 @@ async fn still_holds(db: &Database, row: &PeerNotice, notice: &Notice) -> anyhow
 /// One attempt at `row`; on failure it is put back with a longer wait.
 async fn deliver(
     db: Database,
+    sip_proxy: &SipProxyManager,
     peer: Option<Peer>,
     jwt_secret: &str,
     row: PeerNotice,
@@ -587,6 +559,15 @@ async fn deliver(
         if !still_holds(&db, &row, &notice).await? {
             tracing::debug!(user = %row.user_id, peer = %row.peer, "Notice no longer true; dropped");
             return db.delete_peer_notice(&row.id).await;
+        }
+        // The peer's copy may be the only one that rings until the PBX has
+        // accepted this one.
+        if let Some(device_id) = &row.device_id {
+            if sip_proxy.get_status(device_id).await.as_deref() != Some("registered") {
+                return db
+                    .postpone_peer_notice(&row.id, now_ms().saturating_add(NOT_REGISTERED_WAIT_MS))
+                    .await;
+            }
         }
         let wire = WireNotice { age_ms, notice };
         match peer.deliver(&row.user_id, jwt_secret, &wire).await {

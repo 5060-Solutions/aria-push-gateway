@@ -2944,33 +2944,31 @@ Content-Length: 0\r\n\r\n";
     }
 
     #[tokio::test]
-    async fn re_registering_retires_the_old_devices_sip_binding() {
+    async fn re_registering_never_removes_the_devices_binding() {
         let app = test_app(Some(ISSUER_KEY)).await;
         let pbx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         // The phone registers, then registers again (the same device id, e.g.
         // after the app restarts).
-        let _first = register_as(&app, "bob", "1001", "phone-token", &pbx).await;
+        let first = register_as(&app, "bob", "1001", "phone-token", &pbx).await;
         let mut buf = vec![0u8; 65535];
         let second = post_device(&app, "bob", "1001", "phone-token", &pbx).await;
-        // The old registration sends its Expires: 0 (the PBX must not keep
-        // two bindings for one phone, which it would fork INVITEs to).
-        let mut saw_unregister = false;
-        for _ in 0..4 {
-            let Ok(Ok(n)) =
-                tokio::time::timeout(std::time::Duration::from_millis(500), pbx.recv(&mut buf))
-                    .await
-            else {
-                break;
-            };
+        assert_eq!(first, second);
+        // Both have one binding at the PBX, by the instance: an Expires: 0
+        // from the old registration could arrive last and remove it.
+        let mut registers = 0;
+        while let Ok(Ok(n)) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), pbx.recv(&mut buf)).await
+        {
             let m = String::from_utf8_lossy(&buf[..n]).to_string();
-            if m.starts_with("REGISTER ")
-                && crate::sip::message::extract_header(&m, "Expires").as_deref() == Some("0")
-            {
-                saw_unregister = true;
-                break;
+            if m.starts_with("REGISTER ") {
+                registers += 1;
+                assert_eq!(
+                    crate::sip::message::extract_header(&m, "Expires").as_deref(),
+                    Some("3600")
+                );
             }
         }
-        assert!(saw_unregister, "the replaced device was not unregistered");
+        assert!(registers > 0, "the new registration was not sent");
         assert!(app.device_active(&second).await);
     }
 

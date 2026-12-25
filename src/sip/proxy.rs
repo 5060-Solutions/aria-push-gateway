@@ -115,6 +115,16 @@ pub struct ProxyRegistration {
     stop: tokio::sync::watch::Sender<bool>,
     /// An Expires: 0 REGISTER is in progress; no new calls are offered.
     unregistering: bool,
+    /// A newer registration of the same device and account took over: this
+    /// one sends no REGISTER any more, not even an Expires: 0, which would
+    /// remove the binding they share at the PBX. Its calls carry on.
+    replaced: bool,
+    /// Whether a REGISTER is waiting for its final answer.
+    asked: tokio::sync::watch::Sender<bool>,
+    /// The `asked` of the device's earlier registrations. The PBX may handle
+    /// two connections' requests in either order, so theirs are answered
+    /// before the first of this one is sent.
+    earlier: Vec<tokio::sync::watch::Receiver<bool>>,
     /// When to refresh after a successful REGISTER.
     refresh_after: Duration,
     /// Which SRV target the registration is on and when to move it; `None`
@@ -141,6 +151,9 @@ pub struct ProxyRegistration {
 const REFRESH_AFTER: Duration = Duration::from_secs(2880);
 /// How long a retiring registration waits for the 200 to its Expires: 0.
 const UNREGISTER_GRACE: Duration = Duration::from_secs(5);
+/// How long a registration waits for the answers to its predecessors' last
+/// REGISTERs.
+const EARLIER_ANSWERS: Duration = Duration::from_secs(1);
 
 impl ProxyRegistration {
     /// Expires value for this registration's next REGISTER.
@@ -209,6 +222,27 @@ impl ProxyRegistration {
         self.config.originate = originate;
     }
 
+    /// Whether no REGISTER may start any more.
+    fn is_ending(&self) -> bool {
+        self.unregistering || self.replaced || *self.stop.borrow()
+    }
+
+    /// Whether `other` has the same account at the PBX, and so, for the same
+    /// device, the same binding.
+    fn shares_binding(&self, other: &SipAccountConfig) -> bool {
+        self.config.username == other.username
+            && self.config.domain == other.domain
+            && self.config.effective_registrar() == other.effective_registrar()
+    }
+
+    /// The answers still awaited here and by the registrations before.
+    fn unanswered(&self) -> Vec<tokio::sync::watch::Receiver<bool>> {
+        let mut all = self.earlier.clone();
+        all.push(self.asked.subscribe());
+        all.retain(|asked| *asked.borrow());
+        all
+    }
+
     fn is_registered(&self) -> bool {
         matches!(self.state, ProxyState::Registered)
     }
@@ -247,6 +281,9 @@ impl ProxyRegistration {
             handoff,
             stop: tokio::sync::watch::channel(false).0,
             unregistering: false,
+            replaced: false,
+            asked: tokio::sync::watch::channel(false).0,
+            earlier: Vec::new(),
             refresh_after: REFRESH_AFTER,
             failover: None,
             resolver: None,
@@ -298,6 +335,9 @@ impl ProxyRegistration {
             handoff,
             stop: tokio::sync::watch::channel(false).0,
             unregistering: false,
+            replaced: false,
+            asked: tokio::sync::watch::channel(false).0,
+            earlier: Vec::new(),
             refresh_after: REFRESH_AFTER,
             failover: None,
             resolver: None,
@@ -429,6 +469,9 @@ pub struct OriginateOptions<'a> {
 /// Manages all proxy registrations.
 pub struct SipProxyManager {
     registrations: RwLock<HashMap<String, Arc<RwLock<ProxyRegistration>>>>,
+    /// By device, the answers still awaited by registrations that were
+    /// removed: the device's next registration waits for them.
+    ending: std::sync::Mutex<HashMap<String, Vec<tokio::sync::watch::Receiver<bool>>>>,
     resolver: Arc<SrvResolver>,
     /// Outgoing INVITEs still waiting for a final response that the app
     /// can cancel by `client_ref`.
@@ -484,6 +527,7 @@ impl SipProxyManager {
         let resolver = SrvResolver::new().expect("Failed to create DNS resolver");
         Self {
             registrations: RwLock::new(HashMap::new()),
+            ending: std::sync::Mutex::default(),
             resolver: Arc::new(resolver),
             pending_invites: Arc::new(std::sync::Mutex::new(HashMap::new())),
             next_invite_id: std::sync::atomic::AtomicU64::new(0),
@@ -779,6 +823,9 @@ impl SipProxyManager {
             handoff,
             stop: tokio::sync::watch::channel(false).0,
             unregistering: false,
+            replaced: false,
+            asked: tokio::sync::watch::channel(false).0,
+            earlier: Vec::new(),
             refresh_after: self.refresh_after,
             failover: Some(machine),
             allow_local_targets: self.allow_local_targets,
@@ -803,21 +850,40 @@ impl SipProxyManager {
         }
 
         // Store registration, retiring any previous one for this device
-        // (heartbeat/re-registration): its binding is removed and its
-        // refreshes, loop and socket end instead of running alongside.
+        // (heartbeat/re-registration): its refreshes, loop and socket end
+        // instead of running alongside. The new REGISTER replaces its binding,
+        // which is removed only if it is of another account.
         let previous = {
             let mut regs = self.registrations.write().await;
-            regs.insert(device_id.clone(), reg.clone())
+            let mut new = reg.write().await;
+            new.earlier = self
+                .ending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&device_id)
+                .unwrap_or_default();
+            let previous = regs.insert(device_id.clone(), reg.clone());
+            if let Some(previous) = &previous {
+                let mut previous = previous.write().await;
+                previous.replaced = previous.shares_binding(&new.config);
+                new.earlier.extend(previous.unanswered());
+            }
+            previous
         };
         if let Some(previous) = previous {
             tracing::info!(device = %device_id, "Replacing previous registration");
-            Self::retire(&previous).await;
+            if previous.read().await.replaced {
+                Self::stop_after_grace(&previous).await;
+            } else {
+                Self::retire(&previous).await;
+            }
         }
 
         // Initial REGISTER (and the trust list) as the machine asks.
         let first = {
             let reg = reg.clone();
             async move {
+                Self::await_earlier(&reg).await;
                 if Self::execute(&reg, start_actions).await {
                     Self::drive(&reg, Event::SocketError).await;
                 }
@@ -918,9 +984,35 @@ impl SipProxyManager {
     /// challenge), and stop its refreshes and receive loop once the PBX
     /// confirms, or after a short grace period.
     async fn retire(reg: &Arc<RwLock<ProxyRegistration>>) {
-        if let Err(e) = Self::send_unregister(reg).await {
+        reg.write().await.unregistering = true;
+        Self::await_earlier(reg).await;
+        if let Err(e) = Self::send_register(reg).await {
             tracing::warn!("Failed to send unregister: {}", e);
         }
+        Self::stop_after_grace(reg).await;
+    }
+
+    /// Wait, within bounds, until the PBX has answered the REGISTERs of the
+    /// device's earlier registrations.
+    async fn await_earlier(reg: &Arc<RwLock<ProxyRegistration>>) {
+        let earlier = reg.read().await.earlier.clone();
+        let answered = async {
+            for mut asked in earlier {
+                // An error means that registration is gone.
+                let _ = asked.wait_for(|asked| !*asked).await;
+            }
+        };
+        if tokio::time::timeout(EARLIER_ANSWERS, answered)
+            .await
+            .is_err()
+        {
+            tracing::debug!("An earlier REGISTER is still unanswered");
+        }
+        reg.write().await.earlier.clear();
+    }
+
+    /// End the refreshes and the receive loop after a short grace period.
+    async fn stop_after_grace(reg: &Arc<RwLock<ProxyRegistration>>) {
         let (stop, grace) = {
             let r = reg.read().await;
             (r.stop.clone(), UNREGISTER_GRACE.min(r.refresh_after))
@@ -936,13 +1028,26 @@ impl SipProxyManager {
     /// REGISTER is sent in the background. A registration made afterwards is
     /// not touched.
     pub async fn unregister_device(&self, device_id: &str) {
-        let removed = self.registrations.write().await.remove(device_id);
-        if let Some(reg) = removed {
+        let mut regs = self.registrations.write().await;
+        let Some(reg) = regs.remove(device_id) else {
+            return;
+        };
+        {
             // Before returning: no refresh may start once the caller has been
-            // told the registration is gone.
-            reg.write().await.unregistering = true;
-            tokio::spawn(async move { Self::retire(&reg).await });
+            // told the registration is gone, and a registration made from now
+            // on waits for the answer to the Expires: 0.
+            let mut r = reg.write().await;
+            r.unregistering = true;
+            r.asked.send_replace(true);
+            let mut ending = self
+                .ending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            ending.retain(|_, asked| asked.iter().any(|a| *a.borrow()));
+            ending.insert(device_id.to_string(), r.unanswered());
         }
+        drop(regs);
+        tokio::spawn(async move { Self::retire(&reg).await });
     }
 
     /// Get registration status for a device.
@@ -963,6 +1068,10 @@ impl SipProxyManager {
     async fn send_register(reg: &Arc<RwLock<ProxyRegistration>>) -> anyhow::Result<()> {
         let (msg, server_addr, socket) = {
             let mut r = reg.write().await;
+            if r.replaced {
+                return Ok(());
+            }
+            r.asked.send_replace(true);
             r.cseq += 1;
             let registrar = r.config.effective_registrar().to_string();
             let msg = message::build_register(
@@ -984,7 +1093,10 @@ impl SipProxyManager {
             (msg, r.server_addr, r.socket.clone())
         };
 
-        socket.send_to(msg.as_bytes(), server_addr).await?;
+        if let Err(e) = socket.send_to(msg.as_bytes(), server_addr).await {
+            reg.read().await.asked.send_replace(false);
+            return Err(e.into());
+        }
         tracing::debug!("Sent REGISTER to {}", server_addr);
         Ok(())
     }
@@ -1001,7 +1113,7 @@ impl SipProxyManager {
             }
             let actions = {
                 let mut r = reg.write().await;
-                if r.unregistering || *r.stop.borrow() {
+                if r.is_ending() {
                     return;
                 }
                 match r.failover.as_mut() {
@@ -1046,9 +1158,7 @@ impl SipProxyManager {
                             reg.write().await.local_addr = local;
                         }
                         // Retired or removed while connecting: no REGISTER.
-                        let r = reg.read().await;
-                        let stopped = r.unregistering || *r.stop.borrow();
-                        if stopped {
+                        if reg.read().await.is_ending() {
                             continue;
                         }
                     } else if moved {
@@ -1206,11 +1316,6 @@ impl SipProxyManager {
                 Self::drive(&reg, event).await;
             }
         });
-    }
-
-    async fn send_unregister(reg: &Arc<RwLock<ProxyRegistration>>) -> anyhow::Result<()> {
-        reg.write().await.unregistering = true;
-        Self::send_register(reg).await
     }
 
     async fn handle_message(
@@ -1545,9 +1650,17 @@ impl SipProxyManager {
         text: &str,
         status: u16,
     ) -> anyhow::Result<()> {
+        let cseq = message::extract_header(text, "CSeq")
+            .and_then(|v| v.split_whitespace().next()?.parse::<u32>().ok());
         match status {
             200 => {
                 let mut r = reg.write().await;
+                if cseq == Some(r.cseq) {
+                    r.asked.send_replace(false);
+                } else if r.unregistering {
+                    // To a REGISTER from before the Expires: 0.
+                    return Ok(());
+                }
                 r.auth_attempts = 0;
                 r.stale_retries = 0;
                 if r.unregistering {
@@ -1576,6 +1689,10 @@ impl SipProxyManager {
             401 | 407 => {
                 let (auth_header, server_addr, socket) = {
                     let mut r = reg.write().await;
+                    if r.replaced {
+                        r.asked.send_replace(false);
+                        return Ok(());
+                    }
                     // A stale nonce (RFC 7616 §3.3) does not count against
                     // the wrong-credentials limit, but is bounded itself.
                     let exhausted = if challenge_is_stale(text, status) {
@@ -1589,6 +1706,7 @@ impl SipProxyManager {
                     if exhausted {
                         r.state =
                             ProxyState::Error("Authentication failed — check credentials".into());
+                        r.asked.send_replace(false);
                         tracing::error!(device = %r.device_id, "Too many auth attempts");
                         drop(r);
                         Self::drive(
@@ -1611,6 +1729,7 @@ impl SipProxyManager {
                     let www_auth = match message::extract_header(text, header_name) {
                         Some(h) => h,
                         None => {
+                            r.asked.send_replace(false);
                             r.state = ProxyState::Error("No auth challenge header".into());
                             return Ok(());
                         }
@@ -1628,6 +1747,7 @@ impl SipProxyManager {
                     ) {
                         Some(a) => a,
                         None => {
+                            r.asked.send_replace(false);
                             r.state = ProxyState::Error("Failed to parse auth challenge".into());
                             return Ok(());
                         }
@@ -1661,6 +1781,9 @@ impl SipProxyManager {
             _ if status >= 400 => {
                 {
                     let mut r = reg.write().await;
+                    if cseq == Some(r.cseq) {
+                        r.asked.send_replace(false);
+                    }
                     r.state = ProxyState::Error(format!("Registration failed: {}", status));
                     tracing::error!(device = %r.device_id, status, server = %r.server_addr, "Registration failed");
                 }
@@ -3262,12 +3385,10 @@ Content-Length: 0\r\n\r\n";
             .unwrap();
         let seen = registrar_traffic(&pbx, 700).await;
         let from_old: Vec<_> = seen.iter().filter(|(_, f)| *f == old_gw).collect();
-        assert_eq!(
-            from_old.len(),
-            1,
-            "old registration only unregisters: {from_old:?}"
+        assert!(
+            from_old.is_empty(),
+            "neither refreshes nor removes the binding: {from_old:?}"
         );
-        assert_eq!(expires(&from_old[0].0), "0");
         let new_refreshes = seen
             .iter()
             .filter(|(m, f)| *f != old_gw && expires(m) == "3600")
