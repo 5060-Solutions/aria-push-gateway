@@ -318,6 +318,21 @@ async fn tls_pair() -> (Arc<Node>, Arc<Node>, SipProxyManager) {
     (n1, n2, mgr)
 }
 
+/// Wait for every device's 200: a node having seen a REGISTER does not mean
+/// the gateway has its answer yet.
+async fn all_registered(mgr: &SipProxyManager) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    for dev in ["dev1", "dev2", "dev3"] {
+        while mgr.get_status(dev).await.as_deref() != Some("registered") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{dev} not registered"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn tls_registration_fails_over_to_node2_and_back_to_node1() {
     let (n1, n2, mgr) = tls_pair().await;
@@ -340,7 +355,7 @@ async fn tls_registration_fails_over_to_node2_and_back_to_node1() {
     assert!(register.contains(";transport=tls>"), "{register}");
     assert!(register.contains("+sip.instance=") && register.contains("reg-id=1"));
     assert_eq!(n2.registers(), 0, "node2 is only the backup");
-    assert_eq!(mgr.get_status("dev1").await.as_deref(), Some("registered"));
+    all_registered(&mgr).await;
 
     // node1 goes away: the flow breaks, node1 refuses the reconnect, and
     // the registration moves to node2 at once.
@@ -350,13 +365,7 @@ async fn tls_registration_fails_over_to_node2_and_back_to_node1() {
     })
     .await;
     assert!(took < Duration::from_secs(2), "failover took {took:?}");
-    for dev in ["dev1", "dev2", "dev3"] {
-        assert_eq!(
-            mgr.get_status(dev).await.as_deref(),
-            Some("registered"),
-            "{dev} kept"
-        );
-    }
+    all_registered(&mgr).await;
 
     // node1 comes back: a failback probe finds it and the registration
     // moves home (cooldown + probe interval, sped up 20x: a few seconds).
@@ -366,13 +375,7 @@ async fn tls_registration_fails_over_to_node2_and_back_to_node1() {
         n1.registers() >= before + 3
     })
     .await;
-    for dev in ["dev1", "dev2", "dev3"] {
-        assert_eq!(
-            mgr.get_status(dev).await.as_deref(),
-            Some("registered"),
-            "{dev} kept"
-        );
-    }
+    all_registered(&mgr).await;
 }
 
 #[tokio::test]
