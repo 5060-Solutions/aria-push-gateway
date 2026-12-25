@@ -684,8 +684,9 @@ async fn register(
 }
 
 /// After a SIP registration made without the user's lock, which is now held
-/// again: stamp the phone's contact if the device is still wanted, and end the
-/// SIP registration if it was removed meanwhile.
+/// again: note it if the device is still wanted, and end the SIP registration
+/// if it was removed meanwhile. The phone's contact stays the time it asked: it
+/// may have moved to a peer while this took its time.
 async fn registered_still_wanted(state: &AppState, device_id: &str) -> Result<bool, StatusCode> {
     let active = state
         .db
@@ -696,10 +697,9 @@ async fn registered_still_wanted(state: &AppState, device_id: &str) -> Result<bo
     if active {
         state
             .db
-            .touch_device(device_id)
+            .note_registered(device_id)
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        state.lifecycle.seen(device_id);
     } else {
         state.sip_proxy.unregister_device(device_id).await;
     }

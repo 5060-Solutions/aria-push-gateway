@@ -600,6 +600,15 @@ impl Database {
         .await?)
     }
 
+    /// The device's SIP registration was started. Not a contact of the phone.
+    pub async fn note_registered(&self, id: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE devices SET last_register_at = CURRENT_TIMESTAMP WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     /// Update last_register_at timestamp for a device (heartbeat/keepalive).
     pub async fn touch_device(&self, id: &str) -> anyhow::Result<()> {
         sqlx::query(

@@ -1023,7 +1023,7 @@ async fn a_moved_notice_is_dropped_once_the_sender_no_longer_holds_the_device() 
 
 // 3
 #[tokio::test]
-async fn the_contact_time_is_stamped_again_when_the_registration_completes() {
+async fn the_contact_time_is_when_the_phone_asked_not_when_the_registration_completed() {
     let a = lone(PushManager::new_noop()).await;
     let dead = dead_tls().await;
     let started = chrono::Utc::now().timestamp_millis();
@@ -1031,7 +1031,8 @@ async fn the_contact_time_is_stamped_again_when_the_registration_completes() {
     let finished = chrono::Utc::now().timestamp_millis();
     assert!(finished - started > 1000, "the PBX did not hang");
     let contact = a.db.last_contact_ms(&id).await.unwrap().unwrap();
-    assert!(finished - contact < 500, "{}", finished - contact);
+    // Peers are told that time too, so all instances agree on the order.
+    assert!(contact - started < 500, "{}", contact - started);
 }
 
 // 4
@@ -1310,4 +1311,24 @@ async fn the_old_copy_goes_only_once_the_new_one_has_registered() {
     let registered = Instant::now();
     until("A lets go", async || a.active().await.is_empty()).await;
     assert!(registered.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn a_registration_that_finishes_after_the_phone_moved_is_removed() {
+    let (a, mut b) = pair().await;
+    let open = Arc::new(AtomicBool::new(false));
+    b.pbx = gated_pbx(open.clone()).await;
+    let dead = dead_tls().await;
+    let on_a = tokio::spawn(a.register_hanging(&PHONE, dead).send());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let on_b = b.register(&PHONE).await;
+    on_a.await.unwrap().unwrap();
+    open.store(true, Ordering::SeqCst);
+    settled(&b).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(b.active().await, [on_b]);
+    assert!(
+        a.active().await.is_empty(),
+        "A still holds a copy, nothing pending"
+    );
 }
