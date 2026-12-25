@@ -50,6 +50,16 @@ token_expiry_secs = 2592000
 # "node1.sip.example.com" = "10.8.0.1"
 # "node2.sip.example.com" = "10.8.0.2"
 
+# ── Peer gateways ────────────────────────────────────────────────────────────
+# The other instances of this gateway, told when a phone registers or signs out
+# here so that each phone stays one device at the PBX. They must share
+# auth.secret. `url` is a base URL (https, or http for loopback); `address`
+# connects to that IP:port instead of resolving the host, keeping the host for
+# TLS. Its port must be the URL's.
+# [[peers]]
+# url = "https://gateway.example.com"
+# address = "10.8.0.2:443"
+
 # ── Push Notification Providers ──────────────────────────────────────────────
 
 # Apple Push Notification Service (iOS)

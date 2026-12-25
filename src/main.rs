@@ -9,6 +9,10 @@ mod call_store;
 mod config;
 mod db;
 mod handoff;
+mod lifecycle;
+#[cfg(test)]
+mod lifecycle_tests;
+mod peers;
 mod push;
 #[cfg(test)]
 mod restore_tests;
@@ -88,6 +92,16 @@ async fn main() -> anyhow::Result<()> {
     let db = db::Database::connect(&config.database.url).await?;
     tracing::info!("Database ready");
 
+    let peers = config
+        .peers
+        .iter()
+        .map(peers::Peer::open)
+        .collect::<anyhow::Result<Vec<_>>>()
+        .map_err(|e| anyhow::anyhow!("refusing to start: [[peers]]: {e}"))?;
+    for peer in &peers {
+        tracing::info!(url = %peer.url, "Peer gateway");
+    }
+
     // Initialize SIP proxy manager
     let trusted_sources = config
         .sip
@@ -166,12 +180,21 @@ async fn main() -> anyhow::Result<()> {
         Some(_) => {}
     }
 
-    // Build and start HTTP server
-    let app = server::build_router(
+    // Started once the calls are back, so none is taken for gone.
+    let lifecycle = lifecycle::Lifecycle::new(
         db.clone(),
         sip_proxy.clone(),
         push_manager.clone(),
         handoff.clone(),
+        peers,
+        config.auth.secret.clone(),
+        lifecycle::Timing::default(),
+    );
+    lifecycle.spawn();
+
+    // Build and start HTTP server
+    let app = server::build_router(
+        lifecycle,
         config.auth.secret.clone(),
         config.auth.token_expiry_secs,
         token_issuer_key,

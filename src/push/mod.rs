@@ -5,9 +5,9 @@ use crate::db::DeviceRecord;
 use crate::sip::message;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, RwLock};
 
 /// Longest a push request may take, connect included. The INVITE is held
 /// with no ringback while the push is in flight, so a provider that stalls
@@ -35,6 +35,13 @@ const REFRESH_RETRY: Duration = Duration::from_secs(30);
 const APNS_HOST: &str = "https://api.push.apple.com";
 const APNS_SANDBOX_HOST: &str = "https://api.sandbox.push.apple.com";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+
+/// A push token its provider says is gone for good.
+pub struct DeadToken {
+    pub device_id: String,
+    /// The refused token, never to be logged.
+    pub token: String,
+}
 
 /// Why an incoming-call push was not accepted by the provider.
 #[derive(Debug)]
@@ -88,6 +95,29 @@ impl std::fmt::Display for PushError {
 impl std::error::Error for PushError {}
 
 impl PushError {
+    /// Whether the provider said the token will never work again: FCM's 404
+    /// `UNREGISTERED` or APNs' 410 `Unregistered`, and nothing else.
+    fn token_is_gone(&self) -> bool {
+        let Self::Rejected {
+            provider,
+            status,
+            body,
+        } = self
+        else {
+            return false;
+        };
+        let Ok(body) = serde_json::from_str::<serde_json::Value>(body) else {
+            return false;
+        };
+        match (*provider, *status) {
+            ("FCM", 404) => body["error"]["details"]
+                .as_array()
+                .is_some_and(|d| d.iter().any(|d| d["errorCode"] == "UNREGISTERED")),
+            ("APNs", 410) => body["reason"] == "Unregistered",
+            _ => false,
+        }
+    }
+
     /// Text for the `Reason` header of the 480 the PBX gets.
     pub fn sip_reason_text(&self) -> &'static str {
         match self {
@@ -142,6 +172,8 @@ pub struct PushManager {
     apps: HashMap<String, AppClients>,
     /// Device records keyed by device_id — populated by the server when devices register.
     devices: RwLock<HashMap<String, DeviceRecord>>,
+    /// Where refused tokens are reported, once someone listens.
+    dead_tokens: OnceLock<mpsc::UnboundedSender<DeadToken>>,
 }
 
 /// The push clients of one app of `[push.apps]`.
@@ -489,6 +521,7 @@ impl PushManager {
             fcm: None,
             apps: HashMap::new(),
             devices: RwLock::new(HashMap::new()),
+            dead_tokens: OnceLock::new(),
         }
     }
 
@@ -512,7 +545,72 @@ impl PushManager {
             fcm,
             apps,
             devices: RwLock::new(HashMap::new()),
+            dead_tokens: OnceLock::new(),
         })
+    }
+
+    /// Report refused tokens to `listener`; the first listener stays.
+    pub fn report_dead_tokens_to(&self, listener: mpsc::UnboundedSender<DeadToken>) {
+        let _ = self.dead_tokens.set(listener);
+    }
+
+    /// Note what the provider said about `token`, one of `device`'s. Only a
+    /// dead call token is reported: a dead alert token of its own says
+    /// nothing about whether calls still reach the device.
+    fn judge(
+        &self,
+        device: &DeviceRecord,
+        token: &str,
+        result: Result<(), PushError>,
+    ) -> Result<(), PushError> {
+        if result.as_ref().is_err_and(PushError::token_is_gone) {
+            if token == device.push_token {
+                if let Some(listener) = self.dead_tokens.get() {
+                    let _ = listener.send(DeadToken {
+                        device_id: device.id.clone(),
+                        token: token.to_owned(),
+                    });
+                }
+            } else {
+                tracing::info!(device_id = %device.id, "Alert token is no longer registered; device kept");
+            }
+        }
+        result
+    }
+
+    /// Ask FCM whether an Android device's token still works, delivering
+    /// nothing (`validate_only`).
+    pub async fn validate_token(&self, device: &DeviceRecord) -> Result<(), PushError> {
+        let fcm = self.fcm_for(device)?;
+        let access_token = Self::get_fcm_token(fcm)
+            .await
+            .map_err(|e| PushError::Credentials(e.to_string()))?;
+        let resp = fcm
+            .http
+            .post(&fcm.send_url)
+            .header("Authorization", format!("Bearer {access_token}"))
+            .json(&serde_json::json!({
+                "validate_only": true,
+                "message": { "token": device.push_token }
+            }))
+            .send()
+            .await
+            .map_err(|e| PushError::Transport {
+                provider: "FCM",
+                error: e.to_string(),
+            })?;
+        let result = if resp.status().is_success() {
+            Ok(())
+        } else {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            Err(PushError::Rejected {
+                provider: "FCM",
+                status,
+                body,
+            })
+        };
+        self.judge(device, &device.push_token, result)
     }
 
     /// What this gateway can push to the app `bundle_id`, or `None` when
@@ -606,7 +704,7 @@ impl PushManager {
         }
 
         let extras = extras.for_device(&device);
-        match device.platform.as_str() {
+        let result = match device.platform.as_str() {
             "ios" | "watchos" => {
                 self.send_apns(&device, call_token, caller_uri, caller_name, &extras)
                     .await
@@ -616,7 +714,8 @@ impl PushManager {
                     .await
             }
             _ => Err(PushError::UnknownPlatform(device.platform.clone())),
-        }
+        };
+        self.judge(&device, &device.push_token, result)
     }
 
     /// Send an alert notification to `device`.
@@ -628,11 +727,17 @@ impl PushManager {
             return Err(PushError::NoAlertToken);
         }
         let alert = alert.for_device(device);
-        match device.platform.as_str() {
+        // The token the alert goes to.
+        let token = match device.platform.as_str() {
+            "ios" | "watchos" => device.alert_token.as_deref(),
+            _ => Some(device.alert_token.as_deref().unwrap_or(&device.push_token)),
+        };
+        let result = match device.platform.as_str() {
             "ios" | "watchos" => self.send_apns_alert(device, &alert).await,
             "android" | "wearos" => self.send_fcm_alert(device, &alert).await,
             _ => Err(PushError::UnknownPlatform(device.platform.clone())),
-        }
+        };
+        self.judge(device, token.unwrap_or_default(), result)
     }
 
     async fn send_apns_alert(&self, device: &DeviceRecord, alert: &Alert) -> Result<(), PushError> {
@@ -657,7 +762,7 @@ impl PushManager {
             .await
             .map_err(|e| PushError::Transport {
                 provider: "APNs",
-                error: e.to_string(),
+                error: e.without_url().to_string(),
             })?;
         if resp.status().is_success() {
             Ok(())
@@ -734,7 +839,7 @@ impl PushManager {
             .await
             .map_err(|e| PushError::Transport {
                 provider: "APNs",
-                error: e.to_string(),
+                error: e.without_url().to_string(),
             })?;
 
         if resp.status().is_success() {
@@ -1243,11 +1348,14 @@ pub(crate) fn test_device(id: &str, platform: &str) -> DeviceRecord {
 pub(crate) mod mock {
     use super::*;
     use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-    use tokio::sync::mpsc;
 
     struct State {
         latency_ms: AtomicU64,
         status: AtomicU16,
+        /// The answer's body.
+        body: std::sync::Mutex<String>,
+        /// Every request body received.
+        requests: std::sync::Mutex<Vec<serde_json::Value>>,
         delivered: mpsc::UnboundedSender<(String, std::time::Instant)>,
     }
 
@@ -1264,6 +1372,8 @@ pub(crate) mod mock {
             let state = Arc::new(State {
                 latency_ms: AtomicU64::new(0),
                 status: AtomicU16::new(200),
+                body: std::sync::Mutex::new(r#"{"error":"mock"}"#.into()),
+                requests: Default::default(),
                 delivered: tx,
             });
             let app = axum::Router::new()
@@ -1291,6 +1401,17 @@ pub(crate) mod mock {
             self.state.status.store(status, Ordering::SeqCst);
         }
 
+        /// The status and body FCM answers with.
+        pub(crate) fn answer(&self, status: u16, body: &str) {
+            self.set_status(status);
+            *self.state.body.lock().unwrap() = body.to_string();
+        }
+
+        /// The bodies of the requests so far.
+        pub(crate) fn requests(&self) -> Vec<serde_json::Value> {
+            self.state.requests.lock().unwrap().clone()
+        }
+
         /// A client of this mock with a valid cached access token.
         pub(super) fn client(&self) -> FcmClient {
             FcmClient {
@@ -1314,6 +1435,7 @@ pub(crate) mod mock {
                 fcm: Some(self.client()),
                 apps: HashMap::new(),
                 devices: RwLock::new(HashMap::new()),
+                dead_tokens: OnceLock::new(),
             };
             manager
                 .register_device(test_device(device_id, "android"))
@@ -1325,7 +1447,8 @@ pub(crate) mod mock {
     async fn send(
         axum::extract::State(state): axum::extract::State<Arc<State>>,
         axum::Json(body): axum::Json<serde_json::Value>,
-    ) -> (axum::http::StatusCode, &'static str) {
+    ) -> (axum::http::StatusCode, String) {
+        state.requests.lock().unwrap().push(body.clone());
         let latency = state.latency_ms.load(Ordering::SeqCst);
         tokio::time::sleep(Duration::from_millis(latency)).await;
         let status = state.status.load(Ordering::SeqCst);
@@ -1338,8 +1461,73 @@ pub(crate) mod mock {
         }
         (
             axum::http::StatusCode::from_u16(status).unwrap(),
-            r#"{"error":"mock"}"#,
+            state.body.lock().unwrap().clone(),
         )
+    }
+
+    /// A stand-in for APNs: answers every push with a set status and body.
+    pub(crate) struct MockApns {
+        url: String,
+        state: Arc<ApnsState>,
+    }
+
+    #[derive(Default)]
+    struct ApnsState {
+        answer: std::sync::Mutex<(u16, String)>,
+        requests: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MockApns {
+        pub(crate) async fn start() -> Self {
+            let state = Arc::new(ApnsState {
+                answer: std::sync::Mutex::new((200, String::new())),
+                ..Default::default()
+            });
+            let app = axum::Router::new()
+                .route("/3/device/{token}", axum::routing::post(apns_send))
+                .with_state(state.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            Self { url, state }
+        }
+
+        pub(crate) fn answer(&self, status: u16, body: &str) {
+            *self.state.answer.lock().unwrap() = (status, body.to_string());
+        }
+
+        pub(crate) fn requests(&self) -> usize {
+            self.state.requests.load(Ordering::SeqCst)
+        }
+
+        fn client(&self) -> ApnsClient {
+            ApnsClient {
+                key_id: String::new(),
+                team_id: String::new(),
+                bundle_id: "com.example.aria".into(),
+                host: self.url.clone(),
+                private_key_pem: Vec::new(),
+                http: provider_client(false).unwrap(),
+                cached_jwt: RwLock::new(Some(("test-jwt".into(), chrono::Utc::now().timestamp()))),
+            }
+        }
+    }
+
+    async fn apns_send(
+        axum::extract::State(state): axum::extract::State<Arc<ApnsState>>,
+    ) -> (axum::http::StatusCode, String) {
+        state.requests.fetch_add(1, Ordering::SeqCst);
+        let (status, body) = state.answer.lock().unwrap().clone();
+        (axum::http::StatusCode::from_u16(status).unwrap(), body)
+    }
+
+    /// A manager pushing to these mocks, knowing no device.
+    pub(crate) fn manager_of(fcm: &MockFcm, apns: &MockApns) -> PushManager {
+        PushManager {
+            fcm: Some(fcm.client()),
+            apns: Some(apns.client()),
+            ..PushManager::new_noop()
+        }
     }
 }
 

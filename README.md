@@ -83,6 +83,47 @@ Watches and registrations without an extension UUID keep the previous
 payload format. An app can use a call without `lineId` when the phone has
 just its original account.
 
+### One phone, one device
+
+A phone registers on one instance at a time. When it moves to another because
+one could not be reached, nobody tells the instance it left, which would go on
+ringing its copy once it is back. List the other instances so each tells the
+rest:
+
+```toml
+[[peers]]
+url = "https://gateway.example.com"   # base URL; https unless loopback
+address = "10.8.0.2:443"              # optional: connect here, check TLS for the URL's host
+```
+
+All instances must share `auth.secret`. A malformed entry stops the gateway at
+startup; with none, instances share nothing.
+
+- **What is told.** After a registration, and on both `DELETE` routes, the
+  instance sends `POST /v1/peer/retire` to each peer with a 60 s token of that
+  user. The peer matches devices by the same rules a registration uses (same
+  SIP user, keeping watches and other apps apart, or the same push token), for
+  that user only, and never passes the notice on.
+- **What is kept.** A device whose phone registered or sent a heartbeat there
+  after the reported time, or up to 3 s before it, stays. The time travels as an
+  age, so the instances' clocks need not agree. A registration or `DELETE` by
+  platform and token speaks of the moment it happened; `DELETE /v1/devices/{id}`
+  speaks of the last time that device was heard from, so an app removing the
+  registration it just left never takes away the one it moved to.
+- **Calls.** A device with a ringing or live call is removed after it ends.
+- **A peer that is down.** Notices wait in the database and are retried, backing
+  off to every 5 minutes, for 24 hours. A newer notice about the same phone
+  replaces the older, and one from the peer cancels ours that is older.
+
+### Dead push tokens
+
+A device is removed when its call token is refused for good: FCM 404 with
+`UNREGISTERED`, or APNs 410 `Unregistered`. Nothing else removes it (not a
+timeout, a 5xx, an authentication error or `BadDeviceToken`), and a refused
+iOS alert token alone does not. Once a day, spread over the day, each Android
+token is checked with a `validate_only` send, which delivers nothing. There is
+no such check for APNs.
+
 ### Incoming call responses
 
 The PBX's INVITE is answered without waiting on anything slow:
@@ -896,6 +937,13 @@ The SDES keys travel in the SIP signalling. When an SDP with `a=crypto:` is
 sent to or received from the PBX over UDP or TCP the gateway logs a warning,
 since the keys are then readable on that hop: use `sip_transport: "tls"` to
 keep them confidential.
+
+### Peers
+
+`POST /v1/peer/retire` is for other gateway instances (see
+[One phone, one device](#one-phone-one-device)):
+`{"age_ms", "platform", "push_token", "bundle_id", "sip_username"}`, answered
+`204`. It acts only on the token's own user.
 
 ### Health
 
