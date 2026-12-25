@@ -771,7 +771,13 @@ async fn a_crash_during_a_media_update_restores_the_offered_session() {
         PBX_SDP,
     );
     pbx.send(call.gateway, &refresh).await;
-    let (ok, _) = pbx.next("SIP/2.0 200").await;
+    // The answer to the first INVITE may come again before it.
+    let ok = loop {
+        let (ok, _) = pbx.next("SIP/2.0 200").await;
+        if ok.contains("CSeq: 901 INVITE") {
+            break ok;
+        }
+    };
     assert!(ok.contains("m=audio 4002"), "{ok}");
     gateway.kill().await;
 }
@@ -1847,8 +1853,7 @@ async fn no_register_is_sent_for_a_device_removed_while_connecting() {
     let proxy = gateway.proxy.clone();
     gateway
         .run(async move { proxy.unregister_device(DEVICE).await })
-        .await
-        .unwrap();
+        .await;
     let sent = tokio::time::timeout(Duration::from_secs(2), slow.receive("REGISTER ")).await;
     assert!(sent.is_err(), "registered a removed device");
     assert_eq!(slow.registers, 0);

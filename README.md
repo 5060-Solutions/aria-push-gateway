@@ -83,6 +83,55 @@ Watches and registrations without an extension UUID keep the previous
 payload format. An app can use a call without `lineId` when the phone has
 just its original account.
 
+### One phone, one device
+
+A phone registers on one instance at a time. When it moves to another because
+one could not be reached, nobody tells the instance it left, which would go on
+ringing its copy once it is back. List the other instances so each tells the
+rest:
+
+```toml
+[[peers]]
+url = "https://gateway.example.com"   # base URL; https unless loopback
+address = "10.8.0.2:443"              # optional: connect here, check TLS for the URL's host
+```
+
+All instances must share `auth.secret`. A malformed entry stops the gateway at
+startup; with none, instances share nothing.
+
+- **After a registration** the instance tells each peer the phone moved to it,
+  with `POST /v1/peer/retire` and a 60 s token of that user. The peer removes
+  that user's devices with the same push token, and those with the same SIP
+  user in the same app class (the main app, or one listed app, as both
+  instances see it; watches apart from phones). It sends this, and retries it,
+  only while it still holds that device itself, and not before the PBX has
+  accepted its registration: until then the peer's copy may be the only one
+  that rings.
+- **After `DELETE /v1/devices`** (the PBX, by platform and push token) it tells
+  each peer to remove the same push token, or a watch registered without one.
+  Nothing is matched by SIP user.
+- **`DELETE /v1/devices/{id}` tells nobody.** Apps also use it to remove the
+  registration they have just moved away from.
+- **What is kept.** A device whose phone registered or sent a heartbeat there
+  after the reported time, or up to 3 s before it, stays. A notice older than 24 h is ignored. A notice is never
+  passed on.
+- **Calls.** A device with a ringing or live call is removed after it ends.
+- **A peer that is down.** Notices wait in the database and are retried, backing
+  off to every 5 minutes, for 24 hours. A newer notice about the same phone
+  replaces the older, and a peer's cancels our older one.
+- **Clocks.** Keep the instances within about a minute of each other (run NTP):
+  the peer's token lives 60 s, with 60 s of leeway. The time of a move travels
+  as an age, so smaller differences do not matter.
+
+### Dead push tokens
+
+A device is removed when its call token is refused for good: FCM 404 with
+`UNREGISTERED`, or APNs 410 `Unregistered`. Nothing else removes it (not a
+timeout, a 5xx, an authentication error or `BadDeviceToken`), and a refused
+iOS alert token alone does not. Once a day, spread over the day, each Android
+token is checked with a `validate_only` send, which delivers nothing. There is
+no such check for APNs.
+
 ### Incoming call responses
 
 The PBX's INVITE is answered without waiting on anything slow:
@@ -896,6 +945,13 @@ The SDES keys travel in the SIP signalling. When an SDP with `a=crypto:` is
 sent to or received from the PBX over UDP or TCP the gateway logs a warning,
 since the keys are then readable on that hop: use `sip_transport: "tls"` to
 keep them confidential.
+
+### Peers
+
+`POST /v1/peer/retire` is for other gateway instances (see
+[One phone, one device](#one-phone-one-device)):
+`{"age_ms", "kind": "moved" | "removed", "platform", "push_token", "app", "bundle_id", "sip_username"}`, answered
+`204`. It acts only on the token's own user.
 
 ### Health
 

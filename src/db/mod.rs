@@ -23,6 +23,33 @@ fn restrict_to_owner(file: &std::path::Path) {
     }
 }
 
+/// A notice still to be delivered to a peer. `notice` holds a push token.
+#[derive(Clone, sqlx::FromRow)]
+pub struct PeerNotice {
+    /// Changes whenever a newer notice replaces this one.
+    pub id: String,
+    pub peer: String,
+    pub user_id: String,
+    pub notice: String,
+    /// When what it reports happened, on this instance's clock.
+    pub effective_ms: i64,
+    /// The device a "moved here" notice is about: it is sent only while this
+    /// instance holds it. `None` for a removal.
+    pub device_id: Option<String>,
+    pub attempts: i64,
+}
+
+/// A device waiting for its calls to end before it is removed.
+#[derive(Clone, sqlx::FromRow)]
+pub struct PendingRetirement {
+    pub device_id: String,
+    /// The phone was last registered elsewhere then; `None` when it is the
+    /// push token that is dead.
+    pub effective_ms: Option<i64>,
+    /// The refused push token; `None` when the phone moved.
+    pub dead_token: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Database {
     pool: SqlitePool,
@@ -275,6 +302,61 @@ impl Database {
             }
         }
 
+        // Added with peer notices and token checks. A row from before them
+        // was last heard from when it was last written.
+        for (column, alter) in [
+            (
+                "last_contact_ms",
+                "ALTER TABLE devices ADD COLUMN last_contact_ms INTEGER",
+            ),
+            (
+                "token_check_due_ms",
+                "ALTER TABLE devices ADD COLUMN token_check_due_ms INTEGER",
+            ),
+        ] {
+            let present: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pragma_table_info('devices') WHERE name = ?",
+            )
+            .bind(column)
+            .fetch_one(pool)
+            .await?;
+            if present == 0 {
+                sqlx::query(alter).execute(pool).await?;
+            }
+        }
+        // On every start, not only the first: a build without the column (a
+        // rollback) writes `updated_at` alone.
+        sqlx::query(
+            "UPDATE devices SET last_contact_ms = MAX(COALESCE(last_contact_ms, 0), \
+             COALESCE(CAST(strftime('%s', updated_at) AS INTEGER) * 1000, 0))",
+        )
+        .execute(pool)
+        .await?;
+
+        for sql in [
+            "CREATE TABLE IF NOT EXISTS peer_notices (
+                id TEXT PRIMARY KEY,
+                peer TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                device_key TEXT NOT NULL,
+                notice TEXT NOT NULL,
+                effective_ms INTEGER NOT NULL,
+                device_id TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_ms INTEGER NOT NULL,
+                UNIQUE(peer, user_id, device_key)
+            )",
+            "CREATE TABLE IF NOT EXISTS pending_retirements (
+                device_id TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                effective_ms INTEGER,
+                dead_token TEXT,
+                PRIMARY KEY (device_id, reason)
+            )",
+        ] {
+            sqlx::query(sql).execute(pool).await?;
+        }
+
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_devices_user_id ON devices(user_id)")
             .execute(pool)
             .await?;
@@ -375,8 +457,8 @@ impl Database {
                 id, user_id, platform, push_token, bundle_id, alert_token, originate,
                 sip_username, sip_password, sip_domain, sip_registrar,
                 sip_transport, sip_port, sip_auth_username, sip_display_name,
-                active, created_at, updated_at, device_model, app_version
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                active, created_at, updated_at, device_model, app_version, last_contact_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 push_token = excluded.push_token,
                 alert_token = excluded.alert_token,
@@ -391,6 +473,7 @@ impl Database {
                 sip_display_name = excluded.sip_display_name,
                 active = excluded.active,
                 updated_at = excluded.updated_at,
+                last_contact_ms = excluded.last_contact_ms,
                 device_model = COALESCE(excluded.device_model, devices.device_model),
                 app_version = COALESCE(excluded.app_version, devices.app_version)
             "#,
@@ -415,6 +498,7 @@ impl Database {
         .bind(device.updated_at)
         .bind(&device.device_model)
         .bind(&device.app_version)
+        .bind(device.updated_at.timestamp_millis())
         .execute(&self.pool)
         .await?;
 
@@ -516,12 +600,25 @@ impl Database {
         .await?)
     }
 
-    /// Update last_register_at timestamp for a device (heartbeat/keepalive).
-    pub async fn touch_device(&self, id: &str) -> anyhow::Result<()> {
-        sqlx::query("UPDATE devices SET last_register_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+    /// The device's SIP registration was started. Not a contact of the phone.
+    pub async fn note_registered(&self, id: &str) -> anyhow::Result<()> {
+        sqlx::query("UPDATE devices SET last_register_at = CURRENT_TIMESTAMP WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    /// Update last_register_at timestamp for a device (heartbeat/keepalive).
+    pub async fn touch_device(&self, id: &str) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE devices SET last_register_at = CURRENT_TIMESTAMP, \
+             updated_at = CURRENT_TIMESTAMP, last_contact_ms = ? WHERE id = ?",
+        )
+        .bind(Utc::now().timestamp_millis())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -547,10 +644,10 @@ impl Database {
         .await?)
     }
 
-    /// Deactivate `user_id`'s active devices with this push token, so one
-    /// physical device isn't registered as several of the user's extensions.
-    /// Other users' devices are never touched.
-    pub async fn deactivate_user_devices_for_token(
+    /// `user_id`'s active devices with this push token, which a registration
+    /// with it replaces, so one physical device isn't registered as several of
+    /// the user's extensions. Other users' devices are never matched.
+    pub async fn user_devices_for_token(
         &self,
         user_id: &str,
         push_token: &str,
@@ -558,33 +655,23 @@ impl Database {
         if push_token.is_empty() {
             return Ok(Vec::new());
         }
-        let ids: Vec<String> = sqlx::query_scalar(
-            "UPDATE devices SET active = FALSE, updated_at = CURRENT_TIMESTAMP \
-             WHERE user_id = ? AND push_token = ? AND active = TRUE RETURNING id",
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM devices WHERE user_id = ? AND push_token = ? AND active = TRUE",
         )
         .bind(user_id)
         .bind(push_token)
         .fetch_all(&self.pool)
-        .await?;
-        if !ids.is_empty() {
-            tracing::info!(
-                user = %user_id,
-                deactivated = ids.len(),
-                "deactivated old device registrations by push token"
-            );
-        }
-        Ok(ids)
+        .await?)
     }
 
-    /// Deactivate `user_id`'s active devices for a SIP username. Called before
-    /// registering a new device to prevent stale registrations. Other users'
-    /// devices are never touched. A watch is its own device next to the
-    /// extension's phone: `watch` limits the replacement to devices of the same
-    /// kind, so registering a watch never retires the phone, nor the reverse.
-    /// In the same way an app of `[push.apps]` (`other_apps`, by bundle id) and
-    /// the main app are separate: only devices of the app `bundle_id` belongs
-    /// to are replaced.
-    pub async fn deactivate_user_devices_for_sip_user(
+    /// `user_id`'s active devices for a SIP username, which a registration
+    /// for it replaces. Other users' devices are never matched. A watch is its
+    /// own device next to the extension's phone: `watch` limits the match to
+    /// devices of the same kind, so registering a watch never retires the
+    /// phone, nor the reverse. In the same way an app of `[push.apps]`
+    /// (`other_apps`, by bundle id) and the main app are separate: only
+    /// devices of the app `bundle_id` belongs to are matched.
+    pub async fn user_devices_for_sip_user(
         &self,
         user_id: &str,
         sip_username: &str,
@@ -597,13 +684,12 @@ impl Database {
         let app = bundle_id
             .filter(|b| other_apps.iter().any(|a| a == b))
             .unwrap_or_default();
-        let ids: Vec<String> = sqlx::query_scalar(
-            "UPDATE devices SET active = FALSE, updated_at = CURRENT_TIMESTAMP \
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM devices \
              WHERE user_id = ? AND sip_username = ? AND active = TRUE \
                AND (platform IN ('watchos', 'wearos')) = ? \
                AND (CASE WHEN bundle_id IN (SELECT value FROM json_each(?)) \
-                         THEN bundle_id ELSE '' END) = ? \
-             RETURNING id",
+                         THEN bundle_id ELSE '' END) = ?",
         )
         .bind(user_id)
         .bind(sip_username)
@@ -611,16 +697,233 @@ impl Database {
         .bind(serde_json::to_string(other_apps)?)
         .bind(app)
         .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// When `id`'s phone last registered or sent a heartbeat here.
+    pub async fn last_contact_ms(&self, id: &str) -> anyhow::Result<Option<i64>> {
+        Ok(
+            sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT last_contact_ms FROM devices WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .flatten(),
+        )
+    }
+
+    /// Queue `notice` for `peer`, in place of any older one about the same
+    /// device.
+    pub async fn queue_peer_notice(
+        &self,
+        peer: &str,
+        user_id: &str,
+        device_key: &str,
+        notice: &str,
+        effective_ms: i64,
+        device_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let now = Utc::now().timestamp_millis();
+        sqlx::query(
+            "INSERT INTO peer_notices (id, peer, user_id, device_key, notice, effective_ms, \
+                next_attempt_ms, device_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(peer, user_id, device_key) DO UPDATE SET \
+                id = excluded.id, notice = excluded.notice, \
+                effective_ms = excluded.effective_ms, \
+                attempts = 0, next_attempt_ms = excluded.next_attempt_ms, \
+                device_id = excluded.device_id \
+             WHERE excluded.effective_ms >= peer_notices.effective_ms",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(peer)
+        .bind(user_id)
+        .bind(device_key)
+        .bind(notice)
+        .bind(effective_ms)
+        .bind(now)
+        .bind(device_id)
+        .execute(&self.pool)
         .await?;
-        if !ids.is_empty() {
-            tracing::info!(
-                user = %user_id,
-                sip_user = %sip_username,
-                deactivated = ids.len(),
-                "deactivated old device registrations"
-            );
-        }
-        Ok(ids)
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub async fn list_peer_notices(&self) -> anyhow::Result<Vec<PeerNotice>> {
+        Ok(sqlx::query_as("SELECT * FROM peer_notices")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    /// Notices whose next attempt is due.
+    pub async fn due_peer_notices(&self, now_ms: i64) -> anyhow::Result<Vec<PeerNotice>> {
+        Ok(sqlx::query_as(
+            "SELECT * FROM peer_notices WHERE next_attempt_ms <= ? \
+             ORDER BY next_attempt_ms LIMIT 32",
+        )
+        .bind(now_ms)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Forget a delivered or given-up notice (not one that replaced it).
+    pub async fn delete_peer_notice(&self, id: &str) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM peer_notices WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Look at a notice again at `next_attempt_ms`; it was not tried.
+    pub async fn postpone_peer_notice(&self, id: &str, next_attempt_ms: i64) -> anyhow::Result<()> {
+        sqlx::query("UPDATE peer_notices SET next_attempt_ms = ? WHERE id = ?")
+            .bind(next_attempt_ms)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn retry_peer_notice(&self, id: &str, next_attempt_ms: i64) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE peer_notices SET attempts = attempts + 1, next_attempt_ms = ? WHERE id = ?",
+        )
+        .bind(next_attempt_ms)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Cancel the notices about this device that are no newer than one a
+    /// peer sent us: the phone has been there since.
+    pub async fn cancel_peer_notices(
+        &self,
+        user_id: &str,
+        device_key: &str,
+        until_ms: i64,
+    ) -> anyhow::Result<()> {
+        sqlx::query(
+            "DELETE FROM peer_notices \
+             WHERE user_id = ? AND device_key = ? AND effective_ms <= ?",
+        )
+        .bind(user_id)
+        .bind(device_key)
+        .bind(until_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Run `sql` as written (tests: what an older build or a clock step left).
+    #[cfg(test)]
+    pub async fn raw(&self, sql: &'static str) {
+        sqlx::query(sql).execute(&self.pool).await.unwrap();
+    }
+
+    /// Make every queued notice `by` older (tests).
+    #[cfg(test)]
+    pub async fn age_peer_notices(&self, by: std::time::Duration) -> anyhow::Result<()> {
+        sqlx::query("UPDATE peer_notices SET effective_ms = effective_ms - ?, next_attempt_ms = 0")
+            .bind(i64::try_from(by.as_millis())?)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Remember that a device is to be removed once it has no call.
+    pub async fn defer_retirement(&self, pending: &PendingRetirement) -> anyhow::Result<()> {
+        let reason = if pending.dead_token.is_some() {
+            "dead_token"
+        } else {
+            "moved"
+        };
+        sqlx::query(
+            "INSERT INTO pending_retirements \
+                (device_id, reason, effective_ms, dead_token) \
+             VALUES (?, ?, ?, ?) ON CONFLICT(device_id, reason) DO UPDATE SET \
+                effective_ms = MAX(excluded.effective_ms, pending_retirements.effective_ms), \
+                dead_token = excluded.dead_token",
+        )
+        .bind(&pending.device_id)
+        .bind(reason)
+        .bind(pending.effective_ms)
+        .bind(&pending.dead_token)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn pending_retirements(&self) -> anyhow::Result<Vec<PendingRetirement>> {
+        Ok(sqlx::query_as(
+            "SELECT device_id, effective_ms, dead_token \
+                 FROM pending_retirements",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn drop_retirement(&self, pending: &PendingRetirement) -> anyhow::Result<()> {
+        sqlx::query(
+            "DELETE FROM pending_retirements WHERE device_id = ? \
+             AND effective_ms IS ? AND dead_token IS ?",
+        )
+        .bind(&pending.device_id)
+        .bind(pending.effective_ms)
+        .bind(&pending.dead_token)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Give each Android device without one a time for its first token check,
+    /// spread over `period_ms` from `now_ms`.
+    pub async fn schedule_token_checks(&self, now_ms: i64, period_ms: i64) -> anyhow::Result<()> {
+        sqlx::query(
+            "UPDATE devices SET token_check_due_ms = ? + abs(random() % ?) \
+             WHERE token_check_due_ms IS NULL AND active = TRUE \
+               AND platform IN ('android', 'wearos') AND push_token <> ''",
+        )
+        .bind(now_ms)
+        .bind(period_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Active Android devices whose token check is due.
+    pub async fn devices_due_for_token_check(
+        &self,
+        now_ms: i64,
+    ) -> anyhow::Result<Vec<DeviceRecord>> {
+        Ok(sqlx::query_as(
+            "SELECT * FROM devices WHERE active = TRUE AND token_check_due_ms <= ? \
+               AND platform IN ('android', 'wearos') AND push_token <> '' \
+             ORDER BY token_check_due_ms LIMIT 100",
+        )
+        .bind(now_ms)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn set_token_check_due(&self, id: &str, due_ms: i64) -> anyhow::Result<()> {
+        sqlx::query("UPDATE devices SET token_check_due_ms = ? WHERE id = ?")
+            .bind(due_ms)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub async fn token_check_due(&self, id: &str) -> anyhow::Result<Option<i64>> {
+        Ok(
+            sqlx::query_scalar("SELECT token_check_due_ms FROM devices WHERE id = ?")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await?,
+        )
     }
 
     /// How many active devices of users other than `user_id` carry this push
@@ -739,6 +1042,29 @@ mod tests {
         other.close().await;
 
         assert!(stale.list_active_devices().await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_old_database_gains_contact_times_and_the_peer_tables() {
+        let dir = std::env::temp_dir().join(format!("aria-pgw-peers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gateway.db");
+        let _ = std::fs::remove_file(&path);
+        old_database(&path).await;
+        let url = format!("sqlite://{}", path.display());
+
+        let db = Database::connect(&url).await.unwrap();
+        let written = db.get_device("d1").await.unwrap().unwrap().updated_at;
+        assert_eq!(
+            db.last_contact_ms("d1").await.unwrap(),
+            Some(written.timestamp() * 1000)
+        );
+        assert!(db.list_peer_notices().await.unwrap().is_empty());
+        assert!(db.pending_retirements().await.unwrap().is_empty());
+        assert_eq!(db.token_check_due("d1").await.unwrap(), None);
+        drop(db);
+        assert!(Database::connect(&url).await.is_ok(), "a second start");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

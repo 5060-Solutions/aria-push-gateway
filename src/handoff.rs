@@ -2315,6 +2315,43 @@ impl HandoffManager {
     }
 
     /// Whether a call with this SIP Call-ID is still active.
+    /// Whether `device` has a call ringing on it or up: one delivered to it,
+    /// or one its user placed with its SIP account.
+    pub async fn has_call(&self, device: &crate::db::DeviceRecord) -> bool {
+        // Pending first: `accept_call` holds that lock until the call is in
+        // the active map, so a call cannot slip between the two.
+        if self
+            .pending
+            .read()
+            .await
+            .values()
+            .any(|call| call.device_id == device.id)
+        {
+            return true;
+        }
+        let mut placed = Vec::new();
+        for call in self.active.read().await.values() {
+            match &call.owner {
+                CallOwner::Device(id) if *id == device.id => return true,
+                CallOwner::User(user) if *user == device.user_id => {
+                    placed.push(Arc::clone(&call.proxy_reg));
+                }
+                CallOwner::Device(_) | CallOwner::User(_) => {}
+            }
+        }
+        for registration in placed {
+            let registration = registration.read().await;
+            if registration.sip_username() == device.sip_username
+                && registration
+                    .sip_domain()
+                    .eq_ignore_ascii_case(&device.sip_domain)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     #[cfg(test)]
     pub async fn is_call_active(&self, call_id: &str) -> bool {
         self.active.read().await.contains_key(call_id)

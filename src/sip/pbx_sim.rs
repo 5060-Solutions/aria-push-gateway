@@ -318,6 +318,21 @@ async fn tls_pair() -> (Arc<Node>, Arc<Node>, SipProxyManager) {
     (n1, n2, mgr)
 }
 
+/// Wait for every device's 200: a node having seen a REGISTER does not mean
+/// the gateway has its answer yet.
+async fn all_registered(mgr: &SipProxyManager) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    for dev in ["dev1", "dev2", "dev3"] {
+        while mgr.get_status(dev).await.as_deref() != Some("registered") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{dev} not registered"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn tls_registration_fails_over_to_node2_and_back_to_node1() {
     let (n1, n2, mgr) = tls_pair().await;
@@ -340,7 +355,7 @@ async fn tls_registration_fails_over_to_node2_and_back_to_node1() {
     assert!(register.contains(";transport=tls>"), "{register}");
     assert!(register.contains("+sip.instance=") && register.contains("reg-id=1"));
     assert_eq!(n2.registers(), 0, "node2 is only the backup");
-    assert_eq!(mgr.get_status("dev1").await.as_deref(), Some("registered"));
+    all_registered(&mgr).await;
 
     // node1 goes away: the flow breaks, node1 refuses the reconnect, and
     // the registration moves to node2 at once.
@@ -350,13 +365,7 @@ async fn tls_registration_fails_over_to_node2_and_back_to_node1() {
     })
     .await;
     assert!(took < Duration::from_secs(2), "failover took {took:?}");
-    for dev in ["dev1", "dev2", "dev3"] {
-        assert_eq!(
-            mgr.get_status(dev).await.as_deref(),
-            Some("registered"),
-            "{dev} kept"
-        );
-    }
+    all_registered(&mgr).await;
 
     // node1 comes back: a failback probe finds it and the registration
     // moves home (cooldown + probe interval, sped up 20x: a few seconds).
@@ -366,13 +375,7 @@ async fn tls_registration_fails_over_to_node2_and_back_to_node1() {
         n1.registers() >= before + 3
     })
     .await;
-    for dev in ["dev1", "dev2", "dev3"] {
-        assert_eq!(
-            mgr.get_status(dev).await.as_deref(),
-            Some("registered"),
-            "{dev} kept"
-        );
-    }
+    all_registered(&mgr).await;
 }
 
 #[tokio::test]
@@ -666,4 +669,394 @@ async fn an_outgoing_call_from_an_unknown_registrar_goes_to_the_fallback() {
     assert!(invite.contains("Via: SIP/2.0/TLS "), "{invite}");
     let from = message::extract_header(&invite, "From").unwrap();
     assert!(from.contains("sip:1001@tenant.invalid"), "{from}");
+}
+
+// ── Replacing a registration ────────────────────────────────────────────────
+
+type Bound = Arc<Mutex<std::collections::HashMap<String, usize>>>;
+
+/// A registrar over TLS as Aria's is: every REGISTER is challenged, and a
+/// binding is kept and removed by `+sip.instance` alone. Each request is
+/// handled after a random delay up to `jitter`, so two connections' requests
+/// overtake each other.
+async fn challenging_registrar(
+    acceptor: tokio_rustls::TlsAcceptor,
+    jitter: Duration,
+) -> (u16, Bound) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let bound = Bound::default();
+    let bindings = bound.clone();
+    tokio::spawn(async move {
+        for flow in 0..=usize::MAX {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let (acceptor, bound) = (acceptor.clone(), bindings.clone());
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let (mut read, mut write) = tokio::io::split(tls);
+                let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                tokio::spawn(async move {
+                    while let Some(m) = rx.recv().await {
+                        if write.write_all(&m).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+                let (mut buf, mut chunk) = (Vec::new(), vec![0u8; 8192]);
+                while let Ok(n @ 1..) = read.read(&mut chunk).await {
+                    buf.extend_from_slice(&chunk[..n]);
+                    let Ok(frames) = frame(&mut buf) else { return };
+                    for f in frames {
+                        let Frame::Message(m) = f else { continue };
+                        let text = String::from_utf8_lossy(&m).to_string();
+                        let (tx, bound) = (tx.clone(), bound.clone());
+                        tokio::spawn(async move {
+                            let delay = jitter.mul_f64(rand::random::<f64>());
+                            tokio::time::sleep(delay).await;
+                            let _ = tx.send(registrar_answer(&text, flow, &bound));
+                        });
+                    }
+                }
+            });
+        }
+    });
+    (port, bound)
+}
+
+fn registrar_answer(request: &str, flow: usize, bound: &Bound) -> Vec<u8> {
+    let header = |name| message::extract_header(request, name).unwrap_or_default();
+    if header("Authorization").is_empty() {
+        let challenge =
+            "WWW-Authenticate: Digest realm=\"x\", nonce=\"n\", algorithm=MD5, qop=\"auth\"\r\n";
+        return message::build_response(
+            request,
+            401,
+            "Unauthorized",
+            Some("reg"),
+            false,
+            challenge,
+            None,
+        )
+        .unwrap()
+        .into_bytes();
+    }
+    let contact = header("Contact");
+    let instance = contact
+        .split("urn:uuid:")
+        .nth(1)
+        .and_then(|rest| rest.split('>').next())
+        .unwrap_or_default()
+        .to_string();
+    if header("Expires").trim() == "0" {
+        bound.lock().unwrap().remove(&instance);
+    } else {
+        bound.lock().unwrap().insert(instance, flow);
+    }
+    message::build_response(request, 200, "OK", Some("reg"), false, "", None)
+        .unwrap()
+        .into_bytes()
+}
+
+#[derive(Clone, Copy)]
+enum Churn {
+    Heartbeat,
+    TwoAtOnce,
+    UnregisterThenRegister,
+}
+
+/// Replace a registration 60 times: the binding must be there after each.
+async fn churn(kind: Churn) {
+    let ca = TestCa::new("ca");
+    let jitter = Duration::from_millis(10);
+    let (port, bound) =
+        challenging_registrar(ca.acceptor(&["sip.test", "node1.sip.test"]), jitter).await;
+    let mgr = SipProxyManager::new()
+        .with_resolver(SrvResolver::with_static(dns(
+            "_sips._tcp",
+            &[("node1.sip.test", port)],
+        )))
+        .with_tls(TlsClient::trusting_only(ca.pem().as_bytes()).unwrap());
+    let push = Arc::new(PushManager::new_noop());
+    let handoff = Arc::new(HandoffManager::new());
+    let register =
+        || mgr.register_device("dev1".into(), account("tls"), push.clone(), handoff.clone());
+    register().await.unwrap();
+    let mut lost = 0;
+    for round in 1..=60 {
+        match kind {
+            Churn::Heartbeat => register().await.unwrap(),
+            Churn::TwoAtOnce => {
+                let (a, b) = tokio::join!(register(), register());
+                a.unwrap();
+                b.unwrap();
+            }
+            Churn::UnregisterThenRegister => {
+                mgr.unregister_device("dev1").await;
+                register().await.unwrap();
+            }
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while mgr.get_status("dev1").await.as_deref() != Some("registered") {
+            assert!(tokio::time::Instant::now() < deadline, "not registered");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Whatever the old flow still had on the way has arrived by now.
+        tokio::time::sleep(jitter * 6).await;
+        let flow = bound.lock().unwrap().values().next().copied();
+        // The binding is on the newest flow: a heartbeat makes one each.
+        let newest = !matches!(kind, Churn::Heartbeat) || flow == Some(round);
+        lost += usize::from(flow.is_none() || !newest);
+    }
+    assert_eq!(lost, 0, "bindings lost out of 60");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_heartbeat_never_loses_the_binding() {
+    churn(Churn::Heartbeat).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_registrations_at_once_never_lose_the_binding() {
+    churn(Churn::TwoAtOnce).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unregistering_then_registering_never_loses_the_binding() {
+    churn(Churn::UnregisterThenRegister).await;
+}
+
+#[tokio::test]
+async fn a_replaced_registration_of_another_account_is_still_removed() {
+    let (node, _, mgr) = tls_pair().await;
+    let push = Arc::new(PushManager::new_noop());
+    let handoff = Arc::new(HandoffManager::new());
+    let account_of = |username: &str| {
+        let mut config = account("tls");
+        config.username = username.into();
+        config
+    };
+    for username in ["1001", "1002"] {
+        mgr.register_device(
+            "dev1".into(),
+            account_of(username),
+            push.clone(),
+            handoff.clone(),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    loop {
+        let request = node.next_seen("REGISTER").await;
+        if message::extract_header(&request, "Expires").as_deref() == Some("0") {
+            assert!(request.contains("sip:1001@sip.test"), "{request}");
+            break;
+        }
+    }
+}
+
+/// Wait a while for a message starting `what`, showing what came instead.
+async fn answered(node: &Node, what: &str) {
+    let mut seen = node.seen.lock().await;
+    let mut other = Vec::new();
+    let found = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let m = seen.recv().await.unwrap();
+            if m.starts_with(what) {
+                return;
+            }
+            other.push(m.lines().next().unwrap_or_default().to_string());
+        }
+    })
+    .await;
+    assert!(found.is_ok(), "no {what:?}, only {other:?}");
+}
+
+#[tokio::test]
+async fn a_call_on_the_replaced_flow_carries_on() {
+    let (node, _, mgr) = tls_pair().await;
+    let fcm = MockFcm::start().await;
+    let push = fcm.manager("dev1").await;
+    let handoff = Arc::new(HandoffManager::new());
+    let register =
+        || mgr.register_device("dev1".into(), account("tls"), push.clone(), handoff.clone());
+    register().await.unwrap();
+    wait_for("the binding", Duration::from_secs(3), || {
+        node.registers() == 1
+    })
+    .await;
+    let old = node.state.bound.lock().unwrap().clone().unwrap();
+    let invite = "INVITE sip:1001@127.0.0.1 SIP/2.0\r\n\
+        Via: SIP/2.0/TLS 127.0.0.1;branch=z9hG4bK-old\r\nFrom: <sip:x@y>;tag=1\r\n\
+        To: <sip:1001@sip.test>\r\nCall-ID: kept\r\nCSeq: 1 INVITE\r\n\
+        Content-Length: 0\r\n\r\n";
+    old.send(invite.as_bytes().to_vec()).unwrap();
+    answered(&node, "SIP/2.0 180").await;
+
+    register().await.unwrap();
+    wait_for("the new binding", Duration::from_secs(3), || {
+        node.registers() == 2
+    })
+    .await;
+    let cancel = invite
+        .replacen("INVITE sip", "CANCEL sip", 1)
+        .replace("1 INVITE", "1 CANCEL");
+    old.send(cancel.into_bytes()).unwrap();
+    answered(&node, "SIP/2.0 487").await;
+    // And the replacement removed nothing.
+    let mut seen = node.seen.lock().await;
+    while let Ok(m) = seen.try_recv() {
+        assert_ne!(
+            message::extract_header(&m, "Expires").as_deref(),
+            Some("0"),
+            "{m}"
+        );
+    }
+}
+
+/// Forwards the first connection to `to`; later ones hang.
+async fn first_only(to: u16) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut c, _) = l.accept().await.unwrap();
+        tokio::spawn(async move {
+            let mut s = tokio::net::TcpStream::connect(("127.0.0.1", to))
+                .await
+                .unwrap();
+            let _ = tokio::io::copy_bidirectional(&mut c, &mut s).await;
+        });
+        let mut held = Vec::new();
+        loop {
+            held.push(l.accept().await);
+        }
+    });
+    port
+}
+
+async fn churn_manager(jitter: Duration, first: bool) -> (Bound, SipProxyManager) {
+    let ca = TestCa::new("ca");
+    let (port, bound) =
+        challenging_registrar(ca.acceptor(&["sip.test", "node1.sip.test"]), jitter).await;
+    let port = if first { first_only(port).await } else { port };
+    let mgr = SipProxyManager::new()
+        .with_resolver(SrvResolver::with_static(dns(
+            "_sips._tcp",
+            &[("node1.sip.test", port)],
+        )))
+        .with_tls(TlsClient::trusting_only(ca.pem().as_bytes()).unwrap());
+    (bound, mgr)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signing_out_while_the_replacement_connects_removes_the_binding() {
+    let (bound, mgr) = churn_manager(Duration::from_millis(5), true).await;
+    let mgr = Arc::new(mgr);
+    let push = Arc::new(PushManager::new_noop());
+    let handoff = Arc::new(HandoffManager::new());
+    mgr.register_device("dev1".into(), account("tls"), push.clone(), handoff.clone())
+        .await
+        .unwrap();
+    wait_for("bound", Duration::from_secs(5), || {
+        !bound.lock().unwrap().is_empty()
+    })
+    .await;
+    let m = mgr.clone();
+    let hb = tokio::spawn(async move {
+        m.register_device("dev1".into(), account("tls"), push, handoff)
+            .await
+            .unwrap();
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    mgr.unregister_device("dev1").await;
+    hb.await.unwrap();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(
+        bound.lock().unwrap().is_empty(),
+        "binding left at the PBX after sign-out"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_same_account_spelled_differently_keeps_its_binding() {
+    let (bound, mgr) = churn_manager(Duration::from_millis(10), false).await;
+    let push = Arc::new(PushManager::new_noop());
+    let handoff = Arc::new(HandoffManager::new());
+    let mut lost = 0;
+    for i in 0..60 {
+        let mut c = account("tls");
+        if i % 2 == 1 {
+            c.domain = "SIP.test".into();
+            c.registrar = Some("sip.test".into());
+        }
+        mgr.register_device("dev1".into(), c, push.clone(), handoff.clone())
+            .await
+            .unwrap();
+        while mgr.get_status("dev1").await.as_deref() != Some("registered") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        lost += usize::from(bound.lock().unwrap().is_empty());
+    }
+    assert_eq!(lost, 0, "lost of 60");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_pbx_does_not_lose_the_binding() {
+    let mut runs = tokio::task::JoinSet::new();
+    for _ in 0..30 {
+        runs.spawn(async {
+            let jitter = Duration::from_millis(1000);
+            let (bound, mgr) = churn_manager(jitter, false).await;
+            let push = Arc::new(PushManager::new_noop());
+            let handoff = Arc::new(HandoffManager::new());
+            let mut lost = 0;
+            for _ in 0..4 {
+                mgr.register_device("dev1".into(), account("tls"), push.clone(), handoff.clone())
+                    .await
+                    .unwrap();
+                tokio::time::sleep(jitter * 4).await;
+                mgr.unregister_device("dev1").await;
+                mgr.register_device("dev1".into(), account("tls"), push.clone(), handoff.clone())
+                    .await
+                    .unwrap();
+                tokio::time::sleep(jitter * 4).await;
+                lost += usize::from(bound.lock().unwrap().is_empty());
+            }
+            lost
+        });
+    }
+    let mut lost = 0;
+    while let Some(n) = runs.join_next().await {
+        lost += n.unwrap();
+    }
+    assert_eq!(lost, 0, "lost of 120");
+}
+
+#[tokio::test]
+async fn removed_registrations_are_forgotten() {
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mgr = SipProxyManager::new();
+    let push = Arc::new(PushManager::new_noop());
+    let handoff = Arc::new(HandoffManager::new());
+    for i in 0..20 {
+        let mut c = account("udp");
+        c.domain = "127.0.0.1".into();
+        c.port = silent.local_addr().unwrap().port();
+        mgr.register_device(format!("d{i}"), c, push.clone(), handoff.clone())
+            .await
+            .unwrap();
+        mgr.unregister_device(&format!("d{i}")).await;
+    }
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    let mut c = account("udp");
+    c.domain = "127.0.0.1".into();
+    c.port = silent.local_addr().unwrap().port();
+    mgr.register_device("last".into(), c, push, handoff)
+        .await
+        .unwrap();
+    mgr.unregister_device("last").await;
+    assert!(mgr.ending_len() <= 1, "kept {}", mgr.ending_len());
 }

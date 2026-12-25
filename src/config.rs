@@ -8,6 +8,22 @@ pub struct GatewayConfig {
     pub auth: AuthConfig,
     #[serde(default)]
     pub sip: SipConfig,
+    /// The other gateway instances, told when a phone registers or signs out
+    /// here.
+    #[serde(default)]
+    pub peers: Vec<PeerConfig>,
+}
+
+/// One `[[peers]]` entry.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerConfig {
+    /// The peer's base URL, e.g. `https://push.example.com`.
+    pub url: String,
+    /// Connect to this `IP:port` instead of resolving the URL's host; TLS is
+    /// still checked against the host.
+    #[serde(default)]
+    pub address: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -272,6 +288,7 @@ impl GatewayConfig {
                 apps: std::collections::BTreeMap::new(),
             },
             sip: SipConfig::default(),
+            peers: Vec::new(),
             auth: AuthConfig {
                 secret: PLACEHOLDER_JWT_SECRET.to_string(),
                 token_expiry_secs: default_token_expiry(),
