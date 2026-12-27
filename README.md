@@ -593,6 +593,7 @@ The JWT signing secret (`auth.secret`) is never accepted as `api_key`.
 | `DELETE` | `/v1/devices/{id}` | Unregister device |
 | `DELETE` | `/v1/devices` | Unregister the caller's devices by `platform` (and `push_token`) |
 | `POST` | `/v1/devices/{id}/heartbeat` | Force a fresh SIP REGISTER after a network change |
+| `PUT` | `/v1/devices/{id}/quiet` | Do not disturb on this device alone: `{"on", "until_ms"?}` |
 | `GET` | `/v1/push/apps/{bundle_id}` | Whether calls can be pushed to another app: `{"ios", "android"}`, 404 if not listed |
 
 Fields that end up in SIP messages are validated, and anything else gets
@@ -605,6 +606,14 @@ Fields that end up in SIP messages are validated, and anything else gets
 - `platform`: `ios`, `android`, `watchos` or `wearos`. A watch is a device of its own next to the same extension's phone: `watchos` pushes go through APNs and `wearos` through FCM (the same project and package as the phone app), each to the device's own `push_token`, and a watch's `bundle_id` (`com.solutions5060.aria.ios.watchkitapp`) names the APNs topic (`<bundle_id>.voip` for call pushes); a `watchos` registration that carries a `push_token` must send its `bundle_id` (400 without), since the phone app's topic is not the watch app's. Registering a watch replaces only the caller's earlier watch devices for the same SIP username, never the phone, and registering a phone never replaces a watch. `push_token` is required for a phone (400 without) and optional for a watch: absent or empty stores no token, no push is ever attempted to such a device (a call push answers the PBX 480 `No push token`, `POST /v1/notify` counts it as `skipped`), and since no token identifies it, each registration is a device of its own with a new id (the one returned is its `+sip.instance`) and replaces the caller's earlier watch.
 
 The display name is always sent as an escaped quoted string.
+
+`PUT /v1/devices/{id}/quiet` with `{"on": true, "until_ms": <Unix ms>}` keeps
+calls off one device until then, or until `{"on": false}` when `until_ms` is left
+out. A call for it is not pushed and its binding answers `480` with
+`Reason: ...;text="Do not disturb"` at once, so the extension's other devices
+ring as usual. The binding and calls the device places are untouched, text
+alerts still arrive, and registering again keeps the setting. It answers `204`,
+`404` for a device that isn't the caller's, or `410` for an inactive one.
 
 Registering a device deactivates the caller's own earlier devices with the
 same `sip_username` or the same `push_token`, and ends their SIP registrations

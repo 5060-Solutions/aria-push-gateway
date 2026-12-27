@@ -56,6 +56,8 @@ pub enum PushError {
     /// The device registered with no push token (a watch before on-watch
     /// calling): there is nothing to push to, and that is not a failure.
     NoPushToken,
+    /// The person turned calls off on this device for now.
+    Quiet,
     /// The device has a platform the gateway can't push to.
     UnknownPlatform(String),
     /// The provider credential (APNs JWT, FCM access token) couldn't be had.
@@ -80,6 +82,7 @@ impl std::fmt::Display for PushError {
             Self::NotConfigured(p) => write!(f, "{p} not configured"),
             Self::NoAlertToken => write!(f, "device has no alert token"),
             Self::NoPushToken => write!(f, "device has no push token"),
+            Self::Quiet => write!(f, "device is on do not disturb"),
             Self::UnknownPlatform(p) => write!(f, "unknown platform: {p}"),
             Self::Credentials(e) => write!(f, "push credentials unavailable: {e}"),
             Self::Rejected {
@@ -125,6 +128,7 @@ impl PushError {
             Self::NotConfigured(_) => "Push provider not configured",
             Self::NoAlertToken => "No alert token",
             Self::NoPushToken => "No push token",
+            Self::Quiet => "Do not disturb",
             Self::UnknownPlatform(_) => "Unsupported device platform",
             Self::Credentials(_) => "Push credentials unavailable",
             Self::Rejected { .. } => "Push rejected by provider",
@@ -686,6 +690,13 @@ impl PushManager {
         devices.remove(device_id);
     }
 
+    /// Do not disturb on one device, as [`DeviceRecord::quiet_until_ms`] has it.
+    pub async fn set_quiet(&self, device_id: &str, until_ms: Option<i64>) {
+        if let Some(device) = self.devices.write().await.get_mut(device_id) {
+            device.quiet_until_ms = until_ms;
+        }
+    }
+
     /// Send an incoming call push notification.
     pub async fn send_incoming_call(
         &self,
@@ -701,6 +712,9 @@ impl PushManager {
         };
         if device.push_token.is_empty() {
             return Err(PushError::NoPushToken);
+        }
+        if device.is_quiet(chrono::Utc::now().timestamp_millis()) {
+            return Err(PushError::Quiet);
         }
 
         let extras = extras.for_device(&device);
@@ -1339,6 +1353,7 @@ pub(crate) fn test_device(id: &str, platform: &str) -> DeviceRecord {
         created_at: now,
         updated_at: now,
         last_register_at: None,
+        quiet_until_ms: None,
     }
 }
 
