@@ -91,9 +91,22 @@ pub struct DeviceRecord {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub last_register_at: Option<DateTime<Utc>>,
+    /// Do not disturb on this device alone: no call is pushed before then
+    /// (Unix milliseconds; [`QUIET_UNTIL_TOLD`] until the app turns it off).
+    /// `None` when calls ring. Set by [`Database::set_quiet`] only: registering
+    /// again leaves it.
+    pub quiet_until_ms: Option<i64>,
 }
 
+/// A quiet time with no end of its own.
+pub const QUIET_UNTIL_TOLD: i64 = i64::MAX;
+
 impl DeviceRecord {
+    /// Whether no call is to be pushed at `now_ms`.
+    pub fn is_quiet(&self, now_ms: i64) -> bool {
+        self.quiet_until_ms.is_some_and(|until| now_ms < until)
+    }
+
     pub fn sip_config(&self) -> SipAccountConfig {
         SipAccountConfig {
             username: self.sip_username.clone(),
@@ -312,6 +325,10 @@ impl Database {
             (
                 "token_check_due_ms",
                 "ALTER TABLE devices ADD COLUMN token_check_due_ms INTEGER",
+            ),
+            (
+                "quiet_until_ms",
+                "ALTER TABLE devices ADD COLUMN quiet_until_ms INTEGER",
             ),
         ] {
             let present: i64 = sqlx::query_scalar(
@@ -603,6 +620,16 @@ impl Database {
     /// The device's SIP registration was started. Not a contact of the phone.
     pub async fn note_registered(&self, id: &str) -> anyhow::Result<()> {
         sqlx::query("UPDATE devices SET last_register_at = CURRENT_TIMESTAMP WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Sets when calls ring on a device again; `None`: now.
+    pub async fn set_quiet(&self, id: &str, until_ms: Option<i64>) -> anyhow::Result<()> {
+        sqlx::query("UPDATE devices SET quiet_until_ms = ? WHERE id = ?")
+            .bind(until_ms)
             .bind(id)
             .execute(&self.pool)
             .await?;

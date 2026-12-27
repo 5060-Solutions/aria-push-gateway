@@ -6,7 +6,7 @@ use axum::{
     extract::{rejection::JsonRejection, Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -66,6 +66,7 @@ pub fn build_router(
         .route("/v1/devices/{id}", get(get_device_status))
         .route("/v1/devices/{id}", delete(unregister_device))
         .route("/v1/devices/{id}/heartbeat", post(device_heartbeat))
+        .route("/v1/devices/{id}/quiet", put(set_device_quiet))
         .route("/v1/push/apps/{bundle_id}", get(app_push))
         // Another gateway instance
         .route(NOTICE_PATH, post(peer_retire))
@@ -513,17 +514,18 @@ async fn register(
             uuid::Uuid::new_v4().to_string()
         }
     };
-    // Values the app left out stay as they were stored for this device.
-    if req.device_model.is_none() || req.app_version.is_none() {
-        match state.db.get_device(&device_id).await {
-            Ok(Some(stored)) if stored.user_id == auth.user_id => {
-                req.device_model = req.device_model.or(stored.device_model);
-                req.app_version = req.app_version.or(stored.app_version);
-            }
-            Ok(_) => {}
-            Err(e) => {
-                tracing::warn!(user = %auth.user_id, %e, "could not read the device's stored model");
-            }
+    // Values the app left out stay as they were stored for this device, and so
+    // does its do not disturb.
+    let mut quiet_until_ms = None;
+    match state.db.get_device(&device_id).await {
+        Ok(Some(stored)) if stored.user_id == auth.user_id => {
+            req.device_model = req.device_model.or(stored.device_model);
+            req.app_version = req.app_version.or(stored.app_version);
+            quiet_until_ms = stored.quiet_until_ms;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(user = %auth.user_id, %e, "could not read what is stored for the device");
         }
     }
     let now = chrono::Utc::now();
@@ -554,6 +556,7 @@ async fn register(
         created_at: now,
         updated_at: now,
         last_register_at: None,
+        quiet_until_ms,
     };
 
     // Replace the caller's own earlier registrations for the same SIP user or
@@ -838,6 +841,45 @@ async fn unregister_devices(
         )
         .await;
     Ok(Json(UnregisterDevicesResponse { removed: ids }))
+}
+
+#[derive(Deserialize)]
+struct QuietRequest {
+    /// Whether calls stay off this device.
+    on: bool,
+    /// When they ring again by themselves (Unix milliseconds); left out, when
+    /// the app says so.
+    #[serde(default)]
+    until_ms: Option<i64>,
+}
+
+/// Do not disturb on one device: no call is pushed to it meanwhile, and the PBX
+/// gets a 480 for its binding at once, so the person's other devices ring and a
+/// call nobody else can take goes on to voicemail. The binding stays, the end
+/// comes by itself, and calls placed from the device work as before.
+async fn set_device_quiet(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    body: Result<Json<QuietRequest>, JsonRejection>,
+) -> Result<StatusCode, StatusCode> {
+    let Json(req) = body.map_err(|_| StatusCode::BAD_REQUEST)?;
+    let _guard = state.lifecycle.lock_user(&auth.user_id).await;
+    let device = owned_device(&state, &auth, &id).await?;
+    if !device.active {
+        return Err(StatusCode::GONE);
+    }
+    let until = req
+        .on
+        .then(|| req.until_ms.unwrap_or(crate::db::QUIET_UNTIL_TOLD));
+    state
+        .db
+        .set_quiet(&id, until)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state.push_manager.set_quiet(&id, until).await;
+    tracing::info!(device_id = %id, on = req.on, "device do not disturb");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Device heartbeat — re-registers the SIP proxy connection after network change.
@@ -1563,6 +1605,7 @@ mod tests {
                     created_at: now,
                     updated_at: now,
                     last_register_at: None,
+                    quiet_until_ms: None,
                 })
                 .await
                 .unwrap();
@@ -1827,6 +1870,54 @@ Content-Length: 0\r\n\r\n";
         let (status, _) = app.call(Method::DELETE, "/v1/devices/bob-dev", "bob").await;
         assert_eq!(status, StatusCode::NO_CONTENT);
         assert!(!app.device_active("bob-dev").await);
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_turns_calls_off_on_a_device() {
+        let app = test_app(Some(ISSUER_KEY)).await;
+        app.add_device("bob-dev", "bob", true).await;
+        app.add_device("bob-old", "bob", false).await;
+        let quiet = |id: &str, user: &str, body: &str| {
+            let jwt = auth::create_token(user, JWT_SECRET, 3600).unwrap();
+            app.send(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(format!("/v1/devices/{id}/quiet"))
+                    .header(header::AUTHORIZATION, format!("Bearer {jwt}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_owned()))
+                    .unwrap(),
+            )
+        };
+        let kept = || async {
+            let device = app.db.get_device("bob-dev").await.unwrap().unwrap();
+            device.quiet_until_ms
+        };
+
+        let (status, _) = quiet("bob-dev", "eve", r#"{"on":true}"#).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = quiet("bob-old", "bob", r#"{"on":true}"#).await;
+        assert_eq!(status, StatusCode::GONE);
+        let (status, _) = quiet("bob-dev", "bob", "{}").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(kept().await, None);
+
+        let (status, _) = quiet("bob-dev", "bob", r#"{"on":true,"until_ms":5000}"#).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(kept().await, Some(5000));
+        let device = app.db.get_device("bob-dev").await.unwrap().unwrap();
+        assert!(device.is_quiet(4999));
+        assert!(!device.is_quiet(5000), "it ends by itself");
+        // Registering again writes the row and leaves this.
+        app.add_device("bob-dev", "bob", true).await;
+        assert_eq!(kept().await, Some(5000));
+
+        let (status, _) = quiet("bob-dev", "bob", r#"{"on":true}"#).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(kept().await, Some(crate::db::QUIET_UNTIL_TOLD));
+        let (status, _) = quiet("bob-dev", "bob", r#"{"on":false}"#).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(kept().await, None);
     }
 
     #[tokio::test]
@@ -3047,6 +3138,7 @@ Content-Length: 0\r\n\r\n";
                 created_at: now,
                 updated_at: now,
                 last_register_at: None,
+                quiet_until_ms: None,
             })
             .await
             .unwrap();

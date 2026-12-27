@@ -1651,6 +1651,8 @@ impl SipProxyManager {
                 Err(e) => {
                     if matches!(e, crate::push::PushError::NoPushToken) {
                         tracing::debug!(call_id = %call_id, device = %device_id, "Device has no push token — answering 480");
+                    } else if matches!(e, crate::push::PushError::Quiet) {
+                        tracing::info!(call_id = %call_id, device = %device_id, "Device is on do not disturb — answering 480");
                     } else {
                         tracing::warn!(
                             call_id = %call_id,
@@ -3559,6 +3561,36 @@ Content-Length: 0\r\n\r\n";
             resp.contains("Reason: SIP;cause=480;text=\"No push device registered\"\r\n"),
             "{resp}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_quiet_device_gets_no_push_until_its_time_is_over() {
+        let mut fcm = MockFcm::start().await;
+        let (handoff, reg, pbx, pbx_addr) = registration_pushing_to(&fcm).await;
+        let push = reg.read().await.push_manager.clone();
+        let now = chrono::Utc::now().timestamp_millis();
+        push.set_quiet("test-device", Some(now + 60_000)).await;
+        let invite = incoming_invite("z9hG4bK-in1");
+        SipProxyManager::handle_message(&reg, &invite, pbx_addr)
+            .await
+            .unwrap();
+        assert!(recv_text(&pbx).await.starts_with("SIP/2.0 100 Trying"));
+        let resp = recv_text(&pbx).await;
+        assert!(resp.starts_with("SIP/2.0 480 "), "{resp}");
+        assert!(resp.contains("text=\"Do not disturb\""), "{resp}");
+        assert!(fcm.delivered.try_recv().is_err(), "nothing was pushed");
+        assert_eq!(handoff.pending_count().await, 0);
+        SipProxyManager::handle_message(&reg, &ack_for(&resp, "z9hG4bK-in1"), pbx_addr)
+            .await
+            .unwrap();
+
+        // Its time is over, with nobody telling the gateway.
+        push.set_quiet("test-device", Some(now - 1)).await;
+        let next = incoming_invite("z9hG4bK-in2").replace("in-1", "in-2");
+        SipProxyManager::handle_message(&reg, &next, pbx_addr)
+            .await
+            .unwrap();
+        assert!(fcm.delivered.recv().await.is_some(), "it rings again");
     }
 
     #[tokio::test]

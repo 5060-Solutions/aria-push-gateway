@@ -172,6 +172,7 @@ fn device(pbx: SocketAddr, transport: &str) -> DeviceRecord {
         created_at: now,
         updated_at: now,
         last_register_at: None,
+        quiet_until_ms: None,
     }
 }
 
