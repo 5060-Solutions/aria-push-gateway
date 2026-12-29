@@ -315,6 +315,22 @@ gateway passes the cause on in call status (`GET /v1/calls/{token}/status`) as
 | `Reason: SIP;cause=480` ("Returning call round ended") | `round_ended` | A 30 s round of a call coming back (`X-Aria-Returning`) timed out; it rings again |
 | No `Reason`, or another cause | omitted | The caller gave up: a missed call, as before |
 
+With `answered_elsewhere`, a PBX that knows who answered adds
+`X-Aria-Answered-By: "Ben" <sip:1004@office.example>`, and the status carries
+`answered_by_name` (`"Ben"`, at most 64 characters) and `answered_by_number`
+(`"1004"`):
+
+```json
+{"status": "ended", "reason": "cancelled", "ended_at": "...",
+ "cancel_reason": "answered_elsewhere",
+ "answered_by_name": "Ben", "answered_by_number": "1004"}
+```
+
+Each is omitted when the PBX did not say, and always with any other
+`cancel_reason`. The number may be the person's own extension: another of their
+devices answered. The gateway sends no push for a CANCEL; the app reads the
+status.
+
 Only the cause number of the first `SIP` value counts (the protocol in any
 case, every `Reason` header and comma-separated value read, `Q.850` ignored);
 the quoted text never does. The field is additive: older apps ignore it.
@@ -731,7 +747,7 @@ alert (including accounts set up for calls only). `200` whatever the counts.
 | `POST` | `/v1/calls/{token}/hangup` | Hang up active call (sends BYE to PBX) |
 | `POST` | `/v1/calls/{token}/transfer` | Blind- or attended-transfer an active call (sends REFER to PBX) |
 | `POST` | `/v1/calls/{token}/media` | Move an answered call's media to the phone's new address (re-INVITE; see below) |
-| `GET` | `/v1/calls/{token}/status` | Poll call state: `pending`, `active`, `ended` (with `reason`, e.g. `bye_from_remote`, `transferred`, `held_for_you`, `moved`, `no_media`, `cancelled`; a canceled call may add `cancel_reason`, see [Canceled calls](#canceled-calls-answered-elsewhere)) or `unknown` |
+| `GET` | `/v1/calls/{token}/status` | Poll call state: `pending`, `active`, `ended` (with `reason`, e.g. `bye_from_remote`, `transferred`, `held_for_you`, `moved`, `no_media`, `cancelled`; a canceled call may add `cancel_reason`, `answered_by_name` and `answered_by_number`, see [Canceled calls](#canceled-calls-answered-elsewhere)) or `unknown` |
 
 Offer, accept, reject, hangup and transfer answer `404` when the token is
 unknown, has expired, or belongs to another user's call. `/status` answers
