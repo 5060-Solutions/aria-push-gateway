@@ -1325,6 +1325,14 @@ pub struct EndedCallInfo {
     /// CANCEL gave neither (the caller gave up: a missed call).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cancel_reason: Option<&'static str>,
+    /// With `answered_elsewhere`: the display name of the extension that
+    /// answered, from the CANCEL's `X-Aria-Answered-By`. Omitted when the PBX
+    /// did not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered_by_name: Option<String>,
+    /// As `answered_by_name`: the extension's number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answered_by_number: Option<String>,
 }
 
 impl EndedCallInfo {
@@ -1335,6 +1343,8 @@ impl EndedCallInfo {
             owner: self.owner.clone(),
             originate_refer: self.originate_refer.clone(),
             cancel_reason: self.cancel_reason.map(str::to_string),
+            answered_by_name: self.answered_by_name.clone(),
+            answered_by_number: self.answered_by_number.clone(),
         }
     }
 }
@@ -1350,6 +1360,8 @@ impl From<SavedEnded> for EndedCallInfo {
                 .cancel_reason
                 .as_deref()
                 .and_then(message::known_cancel_reason),
+            answered_by_name: saved.answered_by_name,
+            answered_by_number: saved.answered_by_number,
         }
     }
 }
@@ -1990,6 +2002,7 @@ impl HandoffManager {
             let call = pending.remove(&token).expect("found above");
             drop(pending);
             let cancel_reason = message::cancel_reason(cancel);
+            let answered_by = message::answered_by(cancel);
             tracing::info!(
                 call_id = %call_id,
                 token = %token,
@@ -2005,6 +2018,8 @@ impl HandoffManager {
                 owner: CallOwner::Device(call.device_id),
                 originate_refer: None,
                 cancel_reason,
+                answered_by_name: answered_by.name,
+                answered_by_number: answered_by.number,
             };
             self.record_ended(None, vec![token], Some(info)).await;
             return CancelOutcome::Cancelled {
@@ -2245,6 +2260,8 @@ impl HandoffManager {
             owner: call.owner.clone(),
             originate_refer: call.originate_refer().clone(),
             cancel_reason: None,
+            answered_by_name: None,
+            answered_by_number: None,
         };
         self.record_ended(Some(call_id), tokens, Some(info)).await;
 
@@ -2447,6 +2464,8 @@ impl HandoffManager {
             owner: call.owner.clone(),
             originate_refer: call.originate_refer().clone(),
             cancel_reason: None,
+            answered_by_name: None,
+            answered_by_number: None,
         });
         if !send_bye {
             self.record_ended(Some(call_id), tokens, info).await;
@@ -3914,6 +3933,33 @@ Contact: <sip:2000@10.0.0.1:5060>\r\n\
 Content-Length: 0\r\n\r\n";
 
     // ── Target validation ───────────────────────────────────────────────────
+
+    /// Who answered survives a restart, and a row an older gateway wrote is
+    /// still read.
+    #[test]
+    fn a_saved_ended_call_keeps_who_answered() {
+        let info = EndedCallInfo {
+            reason: "cancelled".to_string(),
+            ended_at: chrono::Utc::now(),
+            owner: CallOwner::Device("d".into()),
+            originate_refer: None,
+            cancel_reason: Some(message::CANCEL_ANSWERED_ELSEWHERE),
+            answered_by_name: Some("Ben".to_string()),
+            answered_by_number: Some("1004".to_string()),
+        };
+        let mut row = serde_json::to_value(info.saved()).unwrap();
+        let read = |row: &serde_json::Value| {
+            EndedCallInfo::from(serde_json::from_value::<SavedEnded>(row.clone()).unwrap())
+        };
+        assert_eq!(read(&row).answered_by_name.as_deref(), Some("Ben"));
+        assert_eq!(read(&row).answered_by_number.as_deref(), Some("1004"));
+        let fields = row.as_object_mut().unwrap();
+        fields.remove("answered_by_name");
+        fields.remove("answered_by_number");
+        let old = read(&row);
+        assert_eq!(old.cancel_reason, Some("answered_elsewhere"));
+        assert_eq!((old.answered_by_name, old.answered_by_number), (None, None));
+    }
 
     #[test]
     fn accepts_numbers_and_extensions() {

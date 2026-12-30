@@ -93,6 +93,12 @@ pub struct SavedEnded {
     pub owner: CallOwner,
     pub originate_refer: Option<Originate>,
     pub cancel_reason: Option<String>,
+    /// Who answered a call answered elsewhere. Absent in a row an older
+    /// gateway wrote.
+    #[serde(default)]
+    pub answered_by_name: Option<String>,
+    #[serde(default)]
+    pub answered_by_number: Option<String>,
 }
 
 enum Op {

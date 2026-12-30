@@ -127,6 +127,64 @@ pub fn known_cancel_reason(saved: &str) -> Option<&'static str> {
         .find(|known| *known == saved)
 }
 
+/// Header on a CANCEL with `Reason: SIP;cause=200` that says who answered:
+/// `"Ben" <sip:1004@office.example>`. The PBX puts it only on a leg to the
+/// same company's own devices.
+pub const ANSWERED_BY_HEADER: &str = "X-Aria-Answered-By";
+/// The longest name or number taken from [`ANSWERED_BY_HEADER`].
+const ANSWERED_BY_MAX_CHARS: usize = 64;
+
+/// Who answered a call that was answered elsewhere: the extension's display
+/// name and its number, each when the CANCEL gave it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AnsweredBy {
+    pub name: Option<String>,
+    pub number: Option<String>,
+}
+
+/// Who answered, from the first [`ANSWERED_BY_HEADER`] of a CANCEL. Nothing
+/// unless its [`cancel_reason`] is [`CANCEL_ANSWERED_ELSEWHERE`].
+///
+/// The name is display text: control characters go and it is cut to
+/// 64 characters. A number that is not a plain extension or phone number is
+/// left out.
+pub fn answered_by(msg: &str) -> AnsweredBy {
+    if cancel_reason(msg) != Some(CANCEL_ANSWERED_ELSEWHERE) {
+        return AnsweredBy::default();
+    }
+    let Some(value) = extract_header(msg, ANSWERED_BY_HEADER) else {
+        return AnsweredBy::default();
+    };
+    let (name, address) = split_name_addr(&value);
+    let name = name.map(|n| {
+        let shown: String = n
+            .chars()
+            .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+            .take(ANSWERED_BY_MAX_CHARS)
+            .collect();
+        shown.trim().to_string()
+    });
+    let number = address
+        .trim_start()
+        .strip_prefix('<')
+        .and_then(|a| a.split_once('>'))
+        .and_then(|(uri, _)| uri.strip_prefix("sip:").or(uri.strip_prefix("sips:")))
+        .and_then(|rest| rest.split_once('@'))
+        .map(|(user, _)| user)
+        .filter(|user| {
+            !user.is_empty()
+                && user.len() <= ANSWERED_BY_MAX_CHARS
+                && user
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+*#-_.".contains(&b))
+        })
+        .map(str::to_string);
+    AnsweredBy {
+        name: name.filter(|n| !n.is_empty()),
+        number,
+    }
+}
+
 /// Split `s` at `sep`, except inside a quoted string (where `\` escapes the
 /// next character).
 fn split_unquoted(s: &str, sep: char) -> Vec<&str> {
@@ -224,24 +282,36 @@ pub fn extract_from_uri(msg: &str) -> Option<(String, String)> {
 /// the PBX writes them that way (`"Pat \"PD\" Doe"`), and the library's
 /// reader stops at the first quote it sees, showing `Pat \`.
 pub fn extract_display_name(msg: &str) -> Option<String> {
-    let from = extract_header(msg, "From")?;
-    let value = from.trim_start();
-    let name = if let Some(quoted) = value.strip_prefix('"') {
+    split_name_addr(&extract_header(msg, "From")?).0
+}
+
+/// A name-addr header value as its display name, unquoted and unescaped, and
+/// what follows the name (from the `<` on). Without a `<` there is no name.
+fn split_name_addr(value: &str) -> (Option<String>, &str) {
+    let value = value.trim_start();
+    let (name, rest) = if let Some(quoted) = value.strip_prefix('"') {
         let mut out = String::new();
-        let mut chars = quoted.chars();
-        while let Some(c) = chars.next() {
+        let mut rest = "";
+        let mut chars = quoted.char_indices();
+        while let Some((i, c)) = chars.next() {
             match c {
-                '\\' => out.extend(chars.next()),
-                '"' => break,
+                '\\' => out.extend(chars.next().map(|(_, c)| c)),
+                '"' => {
+                    rest = &quoted[i + 1..];
+                    break;
+                }
                 c => out.push(c),
             }
         }
-        out
+        (out, rest)
     } else {
-        value.split_once('<')?.0.to_string()
+        match value.find('<') {
+            Some(at) => (value[..at].to_string(), &value[at..]),
+            None => return (None, value),
+        }
     };
     let name = name.trim();
-    (!name.is_empty()).then(|| name.to_string())
+    ((!name.is_empty()).then(|| name.to_string()), rest)
 }
 
 /// The `reg-id` of the gateway's one flow per user (RFC 5626 section 4.2).
@@ -895,6 +965,55 @@ mod tests {
             )),
             Some(CANCEL_ANSWERED_ELSEWHERE)
         );
+    }
+
+    #[test]
+    fn who_answered_is_read_from_an_answered_elsewhere_cancel_only() {
+        let by = |reason: &str, value: &str| {
+            let AnsweredBy { name, number } = answered_by(&cancel_with(&format!(
+                "{reason}X-Aria-Answered-By: {value}\r\n"
+            )));
+            (name, number)
+        };
+        let some = |s: &str| Some(s.to_string());
+        let elsewhere = "Reason: SIP;cause=200;text=\"Call completed elsewhere\"\r\n";
+        let ben = "\"Ben\" <sip:1004@office.example>";
+        assert_eq!(by(elsewhere, ben), (some("Ben"), some("1004")));
+        for other in [
+            "",
+            "Reason: SIP;cause=480\r\n",
+            "Reason: Q.850;cause=16\r\n",
+        ] {
+            assert_eq!(by(other, ben), (None, None), "{other}");
+        }
+        assert_eq!(answered_by(&cancel_with(elsewhere)), AnsweredBy::default());
+        assert_eq!(
+            by(elsewhere, "<sip:1004@office.example>"),
+            (None, some("1004"))
+        );
+        // Escapes, an address inside the quotes, other scripts.
+        assert_eq!(
+            by(elsewhere, r#""Pat \"PD\" O\\Neil" <sip:1002@x>"#),
+            (some(r#"Pat "PD" O\Neil"#), some("1002"))
+        );
+        assert_eq!(
+            by(elsewhere, r#""Eve <sip:911@evil>, " <sip:1003@x>"#),
+            (some("Eve <sip:911@evil>,"), some("1003"))
+        );
+        assert_eq!(
+            by(elsewhere, "\"Zo\u{eb} \u{5c71}\u{7530}\" <sip:1005@x>"),
+            (some("Zo\u{eb} \u{5c71}\u{7530}"), some("1005"))
+        );
+        // Bounded, and nothing unreadable is guessed at.
+        let (name, _) = by(
+            elsewhere,
+            &format!("\"{}\" <sip:1@x>", "\u{e9}".repeat(5000)),
+        );
+        assert_eq!(name.unwrap().chars().count(), 64);
+        assert_eq!(by(elsewhere, "\"unclosed <sip:1@x>").1, None);
+        for bad in ["", "junk", "<sip:x>", "<sip:%0d%0a@x>", "<tel:1004>"] {
+            assert_eq!(by(elsewhere, bad), (None, None), "{bad}");
+        }
     }
 
     #[test]

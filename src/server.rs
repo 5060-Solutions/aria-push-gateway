@@ -2193,6 +2193,30 @@ Content-Length: 0\r\n\r\n";
         assert_eq!(json["status"], "ended");
         assert_eq!(json["reason"], "cancelled");
         assert_eq!(json["cancel_reason"], "answered_elsewhere");
+        // A PBX that does not say who: as before.
+        assert!(json.get("answered_by_name").is_none());
+        assert!(json.get("answered_by_number").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_call_answered_elsewhere_reports_who_answered_it() {
+        let by = "X-Aria-Answered-By: \"Ben \\\"B\\\"\" <sip:1004@office.example>\r\n";
+        let json = status_after_cancel(&format!(
+            "Reason: SIP;cause=200;text=\"Call completed elsewhere\"\r\n{by}"
+        ))
+        .await;
+        assert_eq!(json["reason"], "cancelled");
+        assert_eq!(json["cancel_reason"], "answered_elsewhere");
+        assert_eq!(json["answered_by_name"], "Ben \"B\"");
+        assert_eq!(json["answered_by_number"], "1004");
+
+        // Only with that reason.
+        for reason in ["", "Reason: SIP;cause=480\r\n"] {
+            let json = status_after_cancel(&format!("{reason}{by}")).await;
+            assert_eq!(json["reason"], "cancelled");
+            assert!(json.get("answered_by_name").is_none(), "{json}");
+            assert!(json.get("answered_by_number").is_none(), "{json}");
+        }
     }
 
     #[tokio::test]
